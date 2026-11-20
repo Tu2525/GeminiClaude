@@ -498,6 +498,17 @@ const sum = (xs: Logged[]) => ({ runs: xs.length, tokens: xs.reduce((a, x) => a 
 const short = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n))
 const fmt = (u: ReturnType<typeof sum>) => `${u.runs} runs · ${short(u.tokens)} tokens · ${u.tools} tools`
 
+/// Headless agy auto-denies reads and writes outside its working directory. Any absolute Windows path
+/// named in the brief is added with --add-dir (a file adds its folder), so the brief just works.
+function addDirArgs(prompt: string): string[] {
+  const dirs = new Set<string>()
+  for (const m of prompt.matchAll(/[A-Za-z]:[/\x5c][^\s"'<>|*?`]*/g)) {
+    const p = m[0].replace(/[.,;:)\]]+$/, '').replace(/[/\x5c]+$/, '')
+    dirs.add(/[/\x5c][^/\x5c]*\.[A-Za-z0-9]+$/.test(p) ? p.replace(/[/\x5c][^/\x5c]*$/, '') : p)
+  }
+  return [...dirs].filter(d => d.length > 3).flatMap(d => ['--add-dir', d])
+}
+
 /// One line for a tool step: its name and the first string argument (a command, a path, a query).
 function describe(s: { tool_name?: string; tool_info?: { parameters?: Record<string, unknown> } }): string {
   const arg = Object.values(s.tool_info?.parameters ?? {}).find(v => typeof v === 'string') as string | undefined
@@ -526,7 +537,7 @@ async function callAgy(
   let tokens = 0
   let thinking = 0
   let tools = 0
-  let final: { status?: string; response?: string; error?: unknown; usage?: { total_tokens?: number; thinking_tokens?: number } } | undefined
+  let final: { status?: string; response?: string; error?: unknown; denied_actions?: { action?: string }[]; usage?: { total_tokens?: number; thinking_tokens?: number } } | undefined
   const handle = async (line: string) => {
     let ev: any
     try {
@@ -564,7 +575,7 @@ async function callAgy(
   }
   let code: number | null = null
   try {
-    const proc = $.process.spawn({ argv: [agy, '-p', prompt, '--model', model, '--output-format', 'stream-json'] })
+    const proc = $.process.spawn({ argv: [agy, '-p', prompt, '--model', model, '--output-format', 'stream-json', ...addDirArgs(prompt)] })
     // ponytail: the cap is checked when output arrives, so a silent hang is not cut; kill it from the band if that bites.
     const deadline = Date.now() + MAX_RUN
     await patch({ activity: 'thinking…' })
@@ -599,6 +610,12 @@ async function callAgy(
     const why = final.error ? (typeof final.error === 'string' ? final.error : JSON.stringify(final.error)) : err.trim()
     return { text: `agy failed (${final.status ?? `exit ${code}`}): ${why}`, ok: false, tokens: total, thinking: think, tools, steps }
   }
+  const blocked = final.denied_actions?.map(a => a.action).filter(Boolean) ?? []
+  if (blocked.length && !(final.response ?? reply).trim())
+    return {
+      text: `agy was denied ${[...new Set(blocked)].join(', ')} and produced no output. Headless agy cannot ask for approval. Name the absolute folder it needs in the brief (it is added to the workspace), or add an allow-rule in ~/.gemini/antigravity-cli/settings.json.`,
+      ok: false, tokens: total, thinking: think, tools, steps,
+    }
   const denied = err.trim() ? `\n\nagy notices (soft-denied actions show here):\n${err.trim()}` : ''
   return { text: `${final.response ?? reply}${denied}`, ok: true, tokens: total, thinking: think, tools, steps }
 }

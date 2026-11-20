@@ -97,6 +97,7 @@ Each Gemini run starts cold: it sees the working directory but nothing of your c
 - **10 minutes per task.** A run is cut off after that.
 - **5 tasks per call.** This is a guess at what the plan's rate limit bears, since Google does not publish it. It is one constant, `MAX_PARALLEL`, in [register.tsx](GeminiClaude/hooks/register.tsx).
 - **Parallel only inside one call.** Claude Code runs a plugin tool's calls one at a time, so two separate `delegate` calls run back to back.
+- **Folders outside the working directory.** Headless `agy` is denied reads and writes there. Name the absolute path in the brief and the plugin adds that folder to the run with `--add-dir`. If a run is still denied, the reply says so instead of coming back empty.
 - **One working tree.** Parallel tasks edit the same folder, so give them files that do not overlap.
 - **No follow-ups.** A Gemini run cannot be continued; a second question is a new run.
 - **Briefs up to 30,000 characters.** `agy` takes the prompt as a command-line argument. Put long context in a file and name it in the brief.

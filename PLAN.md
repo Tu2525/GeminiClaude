@@ -9,7 +9,9 @@ The goal is for Gemini models, mainly Hydrogen as a cheaper stand-in for Haiku, 
 - `agy -p "<task>" --model <slug> --output-format json` runs one task headless and returns a JSON envelope: `response`, `error`, `status`, `usage`.
 - Claude Code can't use Gemini as its own model. Instead, a **mod** hands tasks to agy.
 
-## Status (2026-11-14)
+## Status (2026-11-24)
+
+- [x] 0.1.6: delegate runs in the background and replies come back via `$.prompt.submit`; `status` tool; run-end logging; `managerSession` removed. Tried live: a short batch's message started a new turn, and `status` showed the run in flight and finished. Not yet tried: a run over 17 minutes with the chat idle.
 
 - [x] Mod `GeminiClaude` written; it validates and type-checks.
 - [x] agy 1.5.9 installed and signed in; smoke test passed (hydrogen-low)
@@ -31,11 +33,12 @@ What it does:
 1. **At session start** it runs `agy models` and registers the tool `mcp__GeminiClaude__delegate`. The tool's schema is always in the prompt and lists the models, and its description tells Claude to consider Gemini whenever it would spawn a subagent.
 2. **Before a main-thread Agent call** it asks "Claude (type) or Gemini model?", but only when `askOnSpawn` is turned on. By default Claude chooses Gemini itself, guided by a section the mod adds to the system prompt (`prompt.compose`). When asking, up to 3 models are offered, Hydrogen and Argon first, and you can type any other slug. If you pick Gemini, agy runs the task and its reply comes back as the subagent's result.
 3. **Band above the prompt:** shows "ready · N models", the running run, or the last run's model, label, seconds, tokens and ✓/✗, with a Hide button; a new run un-hides it.
-4. **Parallel runs:** the tool takes a `tasks` list of 1 to 5 tasks and runs them at once, one agy process each; the replies come back together, each under its task's heading. While several are in flight the band shows "N agents" and one row per agent (label and model); a finished one drops off.
+4. **Parallel runs:** the tool takes a `tasks` list of 1 to 5 tasks and runs them at once in the background, one agy process each. The call returns at once (a blocking call sent the session nothing, and the desktop app ends a session after ~1000s of silence); a `$.clock.after` timer runs the batch and `$.prompt.submit` sends the replies back as one message, each under its task's heading, which starts a new turn. While several are in flight the band shows "N agents" and one row per agent (label and model); a finished one drops off.
 5. **Delegate checks:** the tool refuses a model slug not in `agy models` (in any task), an empty or over-long `tasks` list, and a brief over 30,000 characters.
 6. **arne routing:** a task with no `model` (or `"auto"`) is judged by arne's Haiku judge prompt (copied from `arne/hooks/backends.ts`, kept equal by hand). Tier S goes to Hydrogen, M and L to Argon, at the judge's effort (L always high); no verdict means Argon medium. The reply starts with `[arne: <slug>, <tier> · <effort> · <reason>]`. An explicit slug skips the judge.
 7. **Live view:** the band shows the tool each agent is on, tool and thinking counts; `/gemini` or the band's Details button opens a side pane with every agent's tool-call history, tokens and thinking (finished runs keep the last 25 steps).
-8. **Skipped:** subagents started by other subagents, `fork`, `web-fetch`, and any session where agy is missing. In that last case it only shows the status line "gemini: agy not found or signed out".
+8. **Status tool:** `mcp__GeminiClaude__status` returns each running agent's step, recent tools and reply so far (kept per run id in a module map, not state, since it changes per word), and the last 5 finished replies (in `recent`, cut to 4,000 characters).
+9. **Skipped:** subagents started by other subagents, `fork`, `web-fetch`, and any session where agy is missing. In that last case it only shows the status line "gemini: agy not found or signed out".
 
 ## Steps
 
@@ -61,9 +64,9 @@ What it does:
 
 ## Known limits
 
-- **30-minute cap:** a run streams through `$.process.spawn` (`--output-format stream-json`) and is stopped after 30 minutes, checked when output arrives; a silent hang is not cut.
+- **No total cap:** a run streams through `$.process.spawn` (`--output-format stream-json`) with no time limit. Runs are in the background, so the desktop app's ~1000s idle stop no longer applies; a hung run stays "running" until the session ends.
 - **No thinking text:** agy's stream gives a `thinking_tokens` count per step, not the reasoning itself.
-- **Parallel only inside one call:** the engine runs this tool's calls one at a time (measured 2026-11-14: two calls in one message ran back to back), so several Geminis work at once only as `tasks` of one call, and Claude waits for all of them. The cap of 5 is a guess at the plan's rate limit.
+- **Parallel only inside one call:** the engine runs this tool's calls one at a time (measured 2026-11-14: two calls in one message ran back to back), so several Geminis work at once only as `tasks` of one call, and their replies come back together. The cap of 5 is a guess at the plan's rate limit.
 - **Shared working tree:** parallel runs edit the same folder, so give them files that don't overlap.
 - **No follow-ups:** a Gemini subagent can't be continued with SendMessage, and it starts with none of this conversation's context.
 - **Unpublished quota:** the Pro plan's limit resets every 5 hours up to a weekly cap, and Google gives no numbers.

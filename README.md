@@ -1,6 +1,6 @@
 # GeminiClaude
 
-A Claude Code plugin that lets Claude hand routine work to Google's Gemini models. Claude writes the brief, the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) (`agy`) runs it on a Gemini model, and the reply comes back to Claude like a subagent's result.
+A Claude Code plugin that lets Claude hand routine work to Google's Gemini models. Claude writes the brief, the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) (`agy`) runs it on a Gemini model, and the reply comes back to Claude as a message once the run is done. Runs are in the background, so Claude keeps working while Gemini does.
 
 Use it to keep Claude usage for the work that needs Claude. Searches across many files, first-pass reviews and simple edits go to Gemini, which runs on your Google AI plan instead.
 
@@ -14,7 +14,10 @@ Use it to keep Claude usage for the work that needs Claude. Searches across many
 ## What you get
 
 - **A `delegate` tool for Claude.** Claude calls `mcp__GeminiClaude__delegate` with a model, a short label and a complete brief. The plugin also adds a short section to the system prompt so Claude knows to weigh Gemini whenever it would start a subagent.
-- **Parallel runs.** One call takes up to 5 tasks and runs them at the same time, one `agy` process each. The replies come back together, each under its task's heading.
+- **Parallel runs.** One call takes up to 5 tasks and runs them at the same time, one `agy` process each. The call returns at once; the replies arrive together later as one message, each under its task's heading.
+- **Background runs.** `delegate` returns at once, so a long search never holds the chat (a blocking call used to get the session stopped by the desktop app after about 17 idle minutes). When a batch finishes, its replies arrive as a message from the plugin and start a new turn.
+- **A `status` tool for Claude.** `mcp__GeminiClaude__status` shows each running agent's current step, recent tool steps and reply so far, plus the last 5 finished replies, so Claude can check in before the replies arrive.
+- **A run log.** `/gemini log` prints the last 40 lines: each batch and run starting, how its stream ended (exit code, result status, stderr), and its time and tokens.
 - **A band above the prompt.** It shows which Gemini agents are running, then the last run's model, time, tokens and whether it succeeded. Press Hide to put it away; the next run brings it back.
 - **An optional picker.** Turn on `askOnSpawn` and you are asked "Claude or Gemini?" each time Claude starts a subagent.
 
@@ -88,13 +91,13 @@ Each Gemini run starts cold: it sees the working directory but nothing of your c
 | Option | Default | What it does |
 | --- | --- | --- |
 | `askOnSpawn` | off | Before a Claude subagent starts, asks whether to run it on a Gemini model instead. Offers up to three models, Hydrogen and Argon first. |
-| `managerSession` | on | Delegate calls lock the chat, so Claude opens a separate Haiku session that runs the Gemini agents and reports back. Off: delegate runs in the main chat. Needs the desktop app's session tools; a plain terminal falls back to a direct call. |
 | `autoHaiku` | off | Before a Claude subagent starts, judges its brief and runs a trivial one (a lookup, a search, a small edit) on Haiku, without asking. A model Claude names is kept. |
 
 ## Limits
 
-- **Claude waits for the batch.** Runs are not in the background: a call returns when its last task finishes.
-- **10 minutes per task.** A run is cut off after that.
+- **Status keeps 4,000 characters per reply,** from the end. The full reply is in the batch's message. Text written while a run is in flight is lost on a reload.
+- **Replies come later.** A `delegate` call returns at once and the batch runs in the background. When its last task finishes, the replies arrive as one message from the plugin, which starts a new turn. A `/reload-plugins` mid-batch loses that batch.
+- **No total time cap per task.** A run lasts as long as agy keeps going. Since runs are in the background, a long one no longer trips the desktop app's ~17-minute idle stop; a run that hangs stays "running" in the band until the session ends.
 - **5 tasks per call.** This is a guess at what the plan's rate limit bears, since Google does not publish it. It is one constant, `MAX_PARALLEL`, in [register.tsx](GeminiClaude/hooks/register.tsx).
 - **Parallel only inside one call.** Claude Code runs a plugin tool's calls one at a time, so two separate `delegate` calls run back to back.
 - **Folders outside the working directory.** Headless `agy` is denied reads and writes there. Name the absolute path in the brief and the plugin adds that folder to the run with `--add-dir`. If a run is still denied, the reply says so instead of coming back empty.

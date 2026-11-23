@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 // The test runner has timers; the mod's own type-check config (no DOM, no node types) does not declare them.
 declare const setTimeout: (fn: (value?: unknown) => void, ms: number) => unknown
@@ -93,21 +93,32 @@ async function boot(
     if (r.stderr) yield { stream: 'stderr', text: r.stderr }
     return { value: { code: r.exitCode, signal: null } }
   })
+  const clock = mock.clock(on)
+  const submitted: string[] = []
+  on('prompt.submit', (_: any, e: any) => (submitted.push(e.text), { text: e.text }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  const delegate = (model: string, prompt: string, description = 'd') =>
-    $.tool.call({ tool: 'mcp__GeminiClaude__delegate', tasks: [{ model, description, prompt }] })
-  const batch = (tasks: { model: string; description: string; prompt: string }[]) =>
-    $.tool.call({ tool: 'mcp__GeminiClaude__delegate', tasks })
+  /** Calls delegate. A started batch runs on the clock; this answers the replies its message carries, header cut. */
+  const call = async (tasks: unknown[]) => {
+    const r = await $.tool.call({ tool: 'mcp__GeminiClaude__delegate', tasks })
+    const started = /^Started Gemini batch #(\d+)/.exec(text(r))
+    if (!started) return r
+    await clock.advance(1)
+    const head = `Gemini batch #${started[1]} finished`
+    let msg: string | undefined
+    while (!(msg = submitted.find(s => s.startsWith(head)))) await new Promise(res => setTimeout(res, 5))
+    return { result: msg.slice(msg.indexOf(':\n\n') + 3) }
+  }
+  const delegate = (model: string, prompt: string, description = 'd') => call([{ model, description, prompt }])
+  const batch = (tasks: { model?: string; description: string; prompt: string }[]) => call(tasks)
   const runs = () => argvs.filter(a => a[1] === '-p')
-  return { argvs, tools, status, delegate, batch, runs }
+  return { argvs, tools, status, delegate, batch, runs, submitted }
 }
 const text = (r: any): string => String(r?.result?.result ?? r?.result ?? '')
 
 test('1 model enum is the 7 slugs in order', async ($, on) => {
   const t = await boot($, on)
-  expect(t.tools.length).toBe(1)
-  expect(t.tools[0].name).toBe('delegate')
+  expect(t.tools.map((x: any) => x.name)).toEqual(['delegate', 'status'])
   expect(t.tools[0].inputSchema.properties.tasks.items.properties.model.enum).toEqual(['auto', ...SLUGS])
 })
 
@@ -299,7 +310,7 @@ test('17 auto: the arne judge picks family and effort from the brief', async ($,
   on('model.complete', (_: any, e: any) => (asked.push(e), { value: { text: verdict, isAnswered: true } as any }))
   const t = await boot($, on)
   const go = async (model?: string) => {
-    await $.tool.call({ tool: 'mcp__GeminiClaude__delegate', tasks: [{ ...(model ? { model } : {}), description: 'd', prompt: 'find X' }] })
+    await t.batch([{ ...(model ? { model } : {}), description: 'd', prompt: 'find X' }])
     return t.runs().at(-1)![4]
   }
   expect(await go()).toBe('gemini-4-hydrogen-low')
@@ -377,15 +388,39 @@ test('20 autoHaiku: a trivial subagent brief runs on Haiku', { options: { autoHa
 })
 
 const compose = async ($: any) => JSON.stringify(await $.prompt.compose({ promptModel: 'haiku', outputStyle: null, tools: [], traits: [], surfaces: [], sections: [] }))
-test('23 managerSession (default on): the prompt routes delegate through a Haiku session', async ($, on) => {
+test('23 the prompt says delegate runs in the background, with no manager session', async ($, on) => {
   on('prompt.compose', (_: any, e: any) => ({ sections: e.sections }))
   await boot($, on)
-  expect(await compose($)).toContain('start_session')
+  const p = await compose($)
+  expect(p).toContain('do not wait, sleep or poll')
+  expect(p).not.toContain('start_session')
 })
-test('24 managerSession off: no manager wording', { options: { managerSession: false } }, async ($, on) => {
-  on('prompt.compose', (_: any, e: any) => ({ sections: e.sections }))
-  await boot($, on)
-  expect(await compose($)).not.toContain('start_session')
+
+test('24 delegate returns at once; the replies come later as a prompt of their own', async ($, on) => {
+  const gates: ((r: Run) => void)[] = []
+  const t = await boot($, on, () => new Promise<Run>(res => gates.push(res)))
+  const r = text(await $.tool.call({ tool: 'mcp__GeminiClaude__delegate', tasks: [{ model: MODEL, description: 'long job', prompt: 'x' }] }))
+  expect(r).toContain('Started Gemini batch #1')
+  expect(t.runs().length).toBe(0) // nothing runs inside the call
+  expect(t.submitted.length).toBe(0)
+})
+
+test('25 status shows a running agent, then its reply once finished', { timeoutMs: 20000 }, async ($, on) => {
+  const gates: ((r: Run) => void)[] = []
+  const t = await boot($, on, () => new Promise<Run>(res => gates.push(res)))
+  const status = async () => text(await $.tool.call({ tool: 'mcp__GeminiClaude__status' } as any))
+  expect(await status()).toContain('## Running (0)')
+  const call = t.delegate(MODEL, 'x', 'slow job')
+  while (gates.length < 1) await new Promise(r => setTimeout(r, 5))
+  const mid = await status()
+  expect(mid).toContain('## Running (1)')
+  expect(mid).toContain(`slow job (${MODEL}), running`)
+  gates[0]!(OK)
+  await call
+  const after = await status()
+  expect(after).toContain('## Running (0)')
+  expect(after).toMatch(/slow job \(.*\), done in/)
+  expect(after).toContain('pong')
 })
 
 test('22 stream-json: tool steps are counted and the result event is the reply', async ($, on) => {

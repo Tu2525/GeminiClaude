@@ -15,13 +15,12 @@ const stepsShown = atom({ plugin: 'GeminiClaude', key: 'stepsShown' } as const, 
 const NEVER_ASK = new Set(['fork', 'web-fetch'])
 // ponytail: favours the two families named when this was written; edit to taste.
 const FAVOURITES = /hydrogen|argon/
-// ponytail: streaming lifts $.process.run's ten-minute cap; this is a runaway guard, raise it if real tasks need more.
-const MAX_RUN = 30 * 60_000
+// ponytail: no time cap; runs are in the background, so a hung run stays "running" until the session ends. Add a $.clock cap if that bites.
 /// Tool steps kept per run; the band shows the last few, the pane all of them.
 const MAX_STEPS = 25
 const PANE = 'gemini-runs'
 // ponytail: keep in step with plugin.json by hand; no manifest read from a module.
-const VERSION = '0.1.2'
+const VERSION = '0.1.6'
 // Windows caps a command line at 32767 characters, and agy takes the prompt only as an argument.
 const MAX_PROMPT = 30_000
 // ponytail: a guess at what the plan's unpublished rate limit bears; raise it if runs don't get throttled.
@@ -34,6 +33,12 @@ let models: string[] = []
 let agy = 'agy'
 /// Numbers each run, so a finished one can be taken off the `running` list.
 let seq = 0
+/// Numbers each delegate call's batch, named in its start reply and in the message that carries its replies.
+let batchSeq = 0
+/// The reply text each running run has written so far, by run id, for the status tool. Not state: it changes per word.
+const partial = new Map<number, string>()
+/// How much of a reply the status tool shows, from its end.
+const MAX_REPLY = 4000
 /// Writes to `running` go through one queue: with streaming, agents patch the shared list at once, and an update is read-then-write.
 let queue: Promise<unknown> = Promise.resolve()
 const inOrder = <T,>(fn: () => Promise<T>): Promise<T> => {
@@ -79,9 +84,9 @@ export const register: Register = (on, options) => {
         'Gemini models are cheaper on Claude usage and suit routine coding, search and review. ' +
         'Each run starts cold in the session working directory with no memory of this conversation, ' +
         'so give it a complete brief. Its edits land in the working tree: review the diff before relying on it. ' +
-        `Takes 1 to ${MAX_PARALLEL} tasks: several tasks run in parallel, one agy process each, and their replies ` +
-        'come back together. Separate calls to this tool run one after another, so put work that should happen ' +
-        'at once in one call, and give parallel tasks files that do not overlap. ' +
+        `Takes 1 to ${MAX_PARALLEL} tasks: they run in parallel in the background, one agy process each. ` +
+        'The call returns at once; the replies arrive together later as a message from the GeminiClaude plugin, ' +
+        'which starts a new turn, so do not wait or poll for them. Give parallel tasks files that do not overlap. ' +
         `Models: ${models.join(', ')}. Leave model out (or "${AUTO}") to have the arne judge pick the model and effort from the brief.`,
       inputSchema: {
         type: 'object',
@@ -110,7 +115,44 @@ export const register: Register = (on, options) => {
       },
       isDeferred: false,
     })
+    await $.tool.register({
+      name: 'status',
+      description:
+        'Check on Gemini runs started with mcp__GeminiClaude__delegate while they work in the background: for each ' +
+        'running agent its model, time so far, current step, recent tool steps and the reply written so far; then the ' +
+        `last ${MAX_RECENT} finished runs with their replies. Read-only and instant. Use it when you want an update; ` +
+        'the full replies still arrive on their own as a message when a batch finishes, so do not poll it in a loop.',
+      inputSchema: { type: 'object', properties: {} },
+      isDeferred: false,
+    })
     return next(e)
+  })
+
+  on('tool.call', { tool: 'mcp__GeminiClaude__status' }, async $ => {
+    const now = Date.now()
+    const tail = (s: string) => (s.length > MAX_REPLY ? `…${s.slice(-MAX_REPLY)}` : s)
+    const runs = await read($, running)
+    const done = await read($, recent)
+    const live = runs.map(r => {
+      const so = r.id !== undefined ? partial.get(r.id) : undefined
+      return [
+        `### ${r.label} (${r.model}), running ${r.started ? Math.round((now - r.started) / 1000) : '?'}s`,
+        `Now: ${r.activity ?? 'starting'} · ${r.tools ?? 0} tool calls · ${r.tokens ?? 0} tokens`,
+        ...(r.steps?.length ? ['Recent steps:', ...r.steps.slice(-8).map(s => `- ${s}`)] : []),
+        so ? `Reply so far:\n${tail(so)}` : 'No reply text yet.',
+      ].join('\n')
+    })
+    const finished = done.map(r =>
+      [`### ${r.label} (${r.model}), ${r.ok === false ? 'failed' : 'done'} in ${r.seconds ?? '?'}s`, r.reply ? tail(r.reply) : '(reply not kept)'].join('\n'),
+    )
+    return {
+      result: [
+        `## Running (${runs.length})`,
+        live.join('\n\n') || 'None.',
+        `## Finished, newest first (${done.length})`,
+        finished.join('\n\n') || 'None.',
+      ].join('\n\n'),
+    }
   })
 
   on('command.run', { command: 'gemini' }, async ($, e) => {
@@ -173,25 +215,17 @@ export const register: Register = (on, options) => {
   on('prompt.compose', async ($, e, next) => {
     const out = await next(e)
     if (models.length === 0) return out
-    // A delegate call blocks this chat until every task is done; a Haiku manager session takes that wait instead.
-    const manager =
-      options.managerSession === false
-        ? ''
-        : ' Standing procedure: a delegate call locks this chat until the Gemini agents finish, so do not call it here. ' +
-          'Start a separate session instead with mcp__ccd_session__start_session (initiation "user_asked", ' +
-          'context "fresh", model "haiku", use_worktree false) whose prompt tells it to call mcp__GeminiClaude__delegate ' +
-          'with the tasks you would have sent (full briefs inside), review any diff the agents leave, and report back ' +
-          'concisely. Carry on with other work here; its report arrives as a note. ' +
-          'Only when start_session is unavailable (a plain terminal), call delegate directly.'
     const text =
       'Gemini subagents: the user has Gemini models available through the Antigravity CLI. ' +
       'For routine, self-contained work (searching, reading many files, simple edits, first-pass review), ' +
       'consider the mcp__GeminiClaude__delegate tool instead of a Claude subagent: write a complete brief, ' +
       'since it starts with no context, and review any diff it leaves. Prefer Claude for design-heavy or ' +
       'conversation-dependent work. If the user names a Gemini model (hydrogen, argon, flash), use it; otherwise leave model out and the arne judge picks model and effort. ' +
-      `To have several Gemini agents work at once, list them as \`tasks\` in one call (up to ${MAX_PARALLEL}): ` +
-      'they run in parallel, while separate calls run one after another.' +
-      manager
+      `To have several Gemini agents work at once, list them as \`tasks\` in one call (up to ${MAX_PARALLEL}). ` +
+      'A delegate call runs in the background and returns at once: the replies arrive later as a message from ' +
+      'the GeminiClaude plugin that starts a new turn, so do not wait, sleep or poll; carry on or end your turn, ' +
+      'and review the replies when they come. For an update before then (what each agent is doing, its reply so far), ' +
+      'call mcp__GeminiClaude__status once; do not poll it in a loop.'
     return { sections: [...out.sections, { id: 'GeminiClaude:delegate', text, scope: 'session' }] }
   })
 
@@ -201,19 +235,30 @@ export const register: Register = (on, options) => {
       return { result: `Give 1 to ${MAX_PARALLEL} tasks in \`tasks\`, each with model, description and prompt.` }
     const unknown = tasks.find(t => t.model !== undefined && t.model !== AUTO && !models.includes(t.model))
     if (unknown) return { result: `Unknown model "${unknown.model}". Available: ${AUTO}, ${models.join(', ')}` }
-    // The engine runs this tool's calls one at a time, so the fan-out happens here, inside one call.
-    const replies = await Promise.all(
-      tasks.map(async t => {
-        if (t.model !== undefined && t.model !== AUTO) return { model: t.model, text: await runAgy($, t.model, t.prompt, t.description) }
-        const v = await judge($, t.prompt)
-        const model = slugFor(v, models)
-        const text = await runAgy($, model, t.prompt, t.description)
-        return { model, text: `[arne: ${model}, ${v ? `${v.tier} · ${v.effort} · ${v.reason}` : 'judge gave no verdict, default'}]\n\n${text}` }
-      }),
-    )
-    if (replies.length === 1) return { result: replies[0]!.text }
-    const sections = replies.map((r, i) => `## ${i + 1}. ${tasks[i]!.description} (${r.model})\n\n${r.text}`)
-    return { result: sections.join('\n\n') }
+    // A call that waited for agy sent the session nothing, and the desktop app ends a session after ~1000s of
+    // silence. So the call returns at once; the batch runs on a timer, outside this dispatch, and its
+    // replies come back as a prompt of their own, which starts a turn once the session is idle.
+    const id = ++batchSeq
+    const labels = tasks.map(t => t.description).join(', ')
+    $.clock.after(1, () => {
+      void (async () => {
+        let text: string
+        try {
+          text = await runTasks($, tasks)
+        } catch (err) {
+          text = `The batch failed: ${err instanceof Error ? err.message : String(err)}`
+        }
+        await note($, `batch #${id} done, sending replies`)
+        await $.prompt.submit({ text: `Gemini batch #${id} finished (${labels}):\n\n${text}` })
+      })()
+    })
+    await note($, `batch #${id} started in the background: ${labels}`)
+    return {
+      result:
+        `Started Gemini batch #${id} in the background (${tasks.length} task${tasks.length > 1 ? 's' : ''}: ${labels}). ` +
+        'The replies arrive later as a message from the GeminiClaude plugin, which starts a new turn. ' +
+        'Do not wait, sleep or poll for them: carry on with other work, or end your turn.',
+    }
   })
 
   on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
@@ -436,6 +481,21 @@ async function listModels($: EngineInterface): Promise<string[]> {
   return []
 }
 
+/// Runs a delegate call's tasks in parallel and joins their replies, one section per task when there are several.
+async function runTasks($: EngineInterface, tasks: Task[]): Promise<string> {
+  const replies = await Promise.all(
+    tasks.map(async t => {
+      if (t.model !== undefined && t.model !== AUTO) return { model: t.model, text: await runAgy($, t.model, t.prompt, t.description) }
+      const v = await judge($, t.prompt)
+      const model = slugFor(v, models)
+      const text = await runAgy($, model, t.prompt, t.description)
+      return { model, text: `[arne: ${model}, ${v ? `${v.tier} · ${v.effort} · ${v.reason}` : 'judge gave no verdict, default'}]\n\n${text}` }
+    }),
+  )
+  if (replies.length === 1) return replies[0]!.text
+  return replies.map((r, i) => `## ${i + 1}. ${tasks[i]!.description} (${r.model})\n\n${r.text}`).join('\n\n')
+}
+
 /// Runs one headless agy task and answers its reply, or why it failed. The band above the prompt follows it.
 async function runAgy($: EngineInterface, model: string, prompt: string, label: string): Promise<string> {
   const started = Date.now()
@@ -446,7 +506,7 @@ async function runAgy($: EngineInterface, model: string, prompt: string, label: 
     await inOrder(() => update($, running, runs => [...runs, { id, model, label, started, activity: 'starting…' }]))
     await update($, isHidden, () => false)
     await note($, `run #${id} start ${model}: ${label}`)
-    out = await callAgy($, model, prompt, patch)
+    out = await callAgy($, model, prompt, patch, text => partial.set(id, text))
     return out.text
   } catch (err) {
     await note($, `run #${id} threw: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`)
@@ -455,8 +515,9 @@ async function runAgy($: EngineInterface, model: string, prompt: string, label: 
     const seconds = Math.round((Date.now() - started) / 100) / 10
     // `recent` first, so the band never draws the previous result between the two writes.
     await update($, recent, rs =>
-      [{ model, label, seconds, tokens: out.tokens, thinking: out.thinking, tools: out.tools, steps: out.steps, ok: out.ok }, ...rs].slice(0, MAX_RECENT),
+      [{ model, label, seconds, tokens: out.tokens, thinking: out.thinking, tools: out.tools, steps: out.steps, ok: out.ok, reply: out.text.slice(-MAX_REPLY) }, ...rs].slice(0, MAX_RECENT),
     )
+    partial.delete(id)
     await logUsage($, out.tokens ?? 0, out.tools ?? 0)
     await note($, `run #${id} ${out.ok ? 'ok' : `FAILED: ${out.text.slice(0, 300)}`} (${seconds}s, ${out.tokens ?? 0} tokens)`)
     await inOrder(() => update($, running, runs => runs.filter(r => r.id !== id)))
@@ -523,6 +584,7 @@ async function callAgy(
   model: string,
   prompt: string,
   patch: (p: Partial<Run>) => Promise<unknown>,
+  live: (text: string) => void,
 ): Promise<{ text: string; ok: boolean; tokens?: number; thinking?: number; tools?: number; steps?: string[] }> {
   if (prompt.length > MAX_PROMPT)
     return {
@@ -560,6 +622,7 @@ async function callAgy(
     } else if (s.step_type === 'agent_response') {
       if (typeof s.text_delta === 'string') {
         reply += s.text_delta
+        live(reply)
         // Once per stretch of writing, not per delta, so the band doesn't redraw on every word.
         if (!writing) {
           writing = true
@@ -576,8 +639,6 @@ async function callAgy(
   let code: number | null = null
   try {
     const proc = $.process.spawn({ argv: [agy, '-p', prompt, '--model', model, '--output-format', 'stream-json', ...addDirArgs(prompt)] })
-    // ponytail: the cap is checked when output arrives, so a silent hang is not cut; kill it from the band if that bites.
-    const deadline = Date.now() + MAX_RUN
     await patch({ activity: 'thinking…' })
     for (;;) {
       const n = await proc.next()
@@ -593,13 +654,12 @@ async function callAgy(
       const lines = buf.split('\n')
       buf = lines.pop() ?? ''
       for (const line of lines) await handle(line)
-      if (Date.now() > deadline) {
-        await proc.return(undefined as never) // ends the loop, which kills the child
-        return { text: `agy was stopped after ${MAX_RUN / 60_000} minutes.`, ok: false, tokens, thinking, tools, steps }
-      }
     }
     if (buf.trim()) await handle(buf)
+    // Why the stream ended: exit code, whether agy sent its final result, and any stderr. A run with no line here hung.
+    await note($, `agy stream ended: exit ${code}, result ${final ? `status ${final.status ?? 'none'}` : 'missing'}${err.trim() ? `, stderr: ${err.trim().slice(-300)}` : ''}`)
   } catch (err2) {
+    await note($, `agy threw while streaming: ${String(err2)}`)
     return { text: `agy did not finish: ${String(err2)}`, ok: false, tokens, thinking, tools, steps }
   }
   const total = final?.usage?.total_tokens ?? tokens

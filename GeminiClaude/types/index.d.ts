@@ -11,6 +11,8 @@ export type Run = {
   steps?: string[]
   thinking?: number
   tools?: number
+  /** A finished run's reply (its tail when long), for the status tool. */
+  reply?: string
 }
 
 declare module 'claude-code' {

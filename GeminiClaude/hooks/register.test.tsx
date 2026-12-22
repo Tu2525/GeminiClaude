@@ -347,7 +347,7 @@ test('17 auto: the arne judge picks family and effort from the brief', async ($,
     await t.batch([{ ...(model ? { model } : {}), description: 'd', prompt: 'find X' }])
     return t.runs().at(-1)!.argv[2]
   }
-  expect(await go()).toBe('gemini-4-hydrogen-low')
+  expect(await go()).toBe('gemini-helium-low')
   expect(asked[0].prompt).toBe('find X')
   verdict = '{"tier":"M","effort":"medium","reason":"edit"}'
   expect(await go('auto')).toBe('gemini-helium-medium')
@@ -479,6 +479,14 @@ test('26 a family agy no longer lists is logged, and its tasks go to the next be
   await t.batch([{ description: 'd', prompt: 'x' }])
   expect(t.runs()[0]!.argv[2]).toBe('gemini-helium-high')
   expect(await log($)).toContain('no neon model')
+})
+
+test('26b Hydrogen stands in when Helium is not listed', async ($, on) => {
+  on('model.complete', () => ({ value: { text: '{"tier":"S","effort":"low","reason":"a lookup"}', isAnswered: true } as any }))
+  const t = await boot($, on, undefined, { exitCode: 0, stderr: '', stdout: MODELS.split('\n').filter(l => !l.includes('helium')).join('\n') })
+  await t.batch([{ description: 'd', prompt: 'x' }])
+  expect(t.runs()[0]!.argv[2]).toBe('gemini-4-hydrogen-low')
+  expect(await log($)).toContain('no helium model')
 })
 
 test('27 a task without a prompt or description refuses the call before anything runs', async ($, on) => {

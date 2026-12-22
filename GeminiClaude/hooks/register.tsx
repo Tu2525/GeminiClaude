@@ -56,8 +56,9 @@ L = only when the hard part is the thinking: architecture, a race or subtle bug,
 Many steps is not L: the model hands searches and grunt work to cheap subagents. When unsure, pick M.
 Effort is high when the prompt asks to think hard or be careful, or touches security.`
 // arne's tiers onto Gemini families, by Google's own wording (antigravity.google/docs/models): Neon is "the core reasoning
-// model", Helium is for everyday coding and subagent tasks, Hydrogen is the Haiku stand-in. Families come and go: session start logs a missing one.
-const FAMILY: Record<Tier, string> = { S: 'hydrogen', M: 'helium', L: 'neon' }
+// model", Helium is for everyday coding and subagent tasks. Hydrogen costs about the same as Helium, so it only stands in for it.
+// Families come and go: session start logs a missing one.
+const FAMILY: Record<Tier, string> = { S: 'helium', M: 'helium', L: 'neon' }
 const inFamily = (slugs: string[], family: string) => slugs.filter(s => s.includes(`-${family}-`))
 
 export const register: Register = (on, options) => {
@@ -74,7 +75,7 @@ export const register: Register = (on, options) => {
       $.ui.status('gemini: agy not found or signed out')
       return next(e)
     }
-    const missing = Object.values(FAMILY).filter(f => inFamily(models, f).length === 0)
+    const missing = [...new Set(Object.values(FAMILY))].filter(f => inFamily(models, f).length === 0)
     if (missing.length) await note($, `no ${missing.join(' or ')} model listed, so auto uses another family: update FAMILY`)
     await $.tool.register({
       name: 'delegate',
@@ -406,10 +407,10 @@ async function judge($: EngineInterface, brief: string): Promise<Verdict | undef
   }
 }
 
-/// A verdict to an agy slug: the tier's family at the verdict's effort (L at high), else the nearest that exists, M's family first.
+/// A verdict to an agy slug: the tier's family at the verdict's effort (L at high), else the nearest that exists.
 function slugFor(v: Verdict | undefined, slugs: string[]): string {
   const { tier, effort } = v ?? { tier: 'M' as Tier, effort: 'medium' }
-  const family = [FAMILY[tier], FAMILY.M, FAMILY.L, FAMILY.S].map(f => inFamily(slugs, f)).find(f => f.length > 0) ?? slugs
+  const family = [FAMILY[tier], 'helium', 'hydrogen', 'neon'].map(f => inFamily(slugs, f)).find(f => f.length > 0) ?? slugs
   const want = tier === 'L' ? 'high' : effort
   return (
     family.find(s => s.endsWith(`-${want}`)) ??

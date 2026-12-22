@@ -19,7 +19,7 @@ Use it to keep Claude usage for the work that needs Claude. Searches across many
 - **A `status` tool for Claude.** `mcp__GeminiClaude__status` shows each running agent's current step, recent tool steps and reply so far, plus the last 5 finished replies, so Claude can check in before the replies arrive.
 - **A run log.** `/gemini log` prints the last 40 lines: each batch and run starting, how its stream ended (exit code, result status, stderr), and its time and tokens.
 - **A band above the prompt.** It shows which Gemini agents are running, then the last run's model, time, tokens and whether it succeeded. Press Hide to put it away; the next run brings it back.
-- **Automatic model choice.** When Claude names no model, a quick Haiku check rates the task: lookups go to Hydrogen, normal coding to Helium, hard thinking to Neon. If your plan lacks one of them, another of the three is used and `/gemini log` says so.
+- **Automatic model choice.** When Claude names no model, a quick Haiku check rates the task: lookups and normal coding go to Helium, hard thinking to Neon. If your plan lacks one of them, another family is used (Hydrogen first in place of Helium) and `/gemini log` says so.
 
 ## Requirements
 

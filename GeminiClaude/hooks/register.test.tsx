@@ -3,23 +3,55 @@ import { expect, mock, test } from 'claude-code/testing'
 // The test runner has timers; the mod's own type-check config (no DOM, no node types) does not declare them.
 declare const setTimeout: (fn: (value?: unknown) => void, ms: number) => unknown
 
-const MODELS = `Fetching available models...
-gemini-4-argon-medium\tGemini 4 Argon (Medium)
-gemini-4-argon-high\tGemini 4 Argon (High)
-gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
-gemini-pro-orchestrator-g1-pro\tOrchestrator (Argon)
-gemini-3.8-flash-low\tGemini 3.8 Flash (Low)
+// `agy models` as agy 1.6.1 prints it. Refresh it when the families change: routing picks from these names.
+const MODELS = `gemini-4-neon-high\tGemini Neon (High)
+gemini-4-neon-xhigh\tGemini Neon (XHigh)
+gemini-4-neon-medium\tGemini Neon (Medium)
+gemini-4-neon-low\tGemini Neon (Low)
+gemini-4-carbon-medium\tGemini Carbon (Medium)
+gemini-4-carbon-high\tGemini Carbon (High)
+gemini-4-carbon-low\tGemini Carbon (Low)
+gemini-helium-high\tGemini Helium (High)
+gemini-helium-xhigh\tGemini Helium (XHigh)
+gemini-helium-medium\tGemini Helium (Medium)
+gemini-helium-low\tGemini Helium (Low)
+gemini-4-hydrogen-high\tGemini Hydrogen (High)
+gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)
+gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)
+gemini-4-hydrogen-low\tGemini Hydrogen (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+gemini-pro-orchestrator\tOrchestrator (Carbon)
 claude-opus-5-5-low\tClaude Opus 5.5 (Low)
-gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
+claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
 `
 const SLUGS = [
-  'gemini-4-argon-medium',
-  'gemini-4-argon-high',
+  'gemini-4-neon-high',
+  'gemini-4-neon-xhigh',
+  'gemini-4-neon-medium',
+  'gemini-4-neon-low',
+  'gemini-4-carbon-medium',
+  'gemini-4-carbon-high',
+  'gemini-4-carbon-low',
+  'gemini-helium-high',
+  'gemini-helium-xhigh',
+  'gemini-helium-medium',
+  'gemini-helium-low',
+  'gemini-4-hydrogen-high',
+  'gemini-4-hydrogen-xhigh',
+  'gemini-4-hydrogen-medium',
   'gemini-4-hydrogen-low',
-  'gemini-pro-orchestrator-g1-pro',
-  'gemini-3.8-flash-low',
+  'gemini-pro-orchestrator-neon',
+  'gemini-pro-orchestrator',
   'claude-opus-5-5-low',
-  'gpt-oss-120b-medium',
+  'claude-opus-5-5-medium',
+  'claude-opus-5-5-high',
+  'claude-sonnet-5-5-low',
+  'claude-sonnet-5-5-medium',
+  'claude-sonnet-5-5-high',
 ]
 const OK = {
   exitCode: 0,
@@ -34,7 +66,7 @@ const FAIL = {
     '{"conversation_id":"","status":"ERROR","response":"","error":"boom happened","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}',
 }
 type Run = { exitCode: number; stdout: string; stderr: string }
-const MODEL = 'gemini-3.8-flash-low'
+const MODEL = 'gemini-4-hydrogen-low'
 const LOCAL = 'C:\\L'
 const BAND = (surface: 'terminal' | 'desktop') =>
   ({
@@ -52,38 +84,38 @@ const BAND = (surface: 'terminal' | 'desktop') =>
     },
   }) as const
 
-/** Installs engine stubs and starts the session. `agyRun` answers `-p` runs; every argv is recorded. */
+/** Installs engine stubs and starts the session. `agyRun` answers each run's brief; every run's argv and brief are recorded. */
 async function boot(
   $: any,
   on: any,
-  agyRun: (argv: string[]) => Run | Promise<Run> = () => OK,
+  agyRun: (brief: string) => Run | Promise<Run> = () => OK,
   models: Run | 'missing' = { exitCode: 0, stdout: MODELS, stderr: '' },
 ) {
-  const argvs: string[][] = []
+  const spawned: { argv: string[]; brief: string }[] = []
   const tools: any[] = []
   const status: (string | undefined)[] = []
   on('env.get', () => ({ value: LOCAL }))
-  const store = new Map<string, unknown>()
-  on('store.get', (_: any, e: any) => ({ value: store.get(e.key) }))
-  on('store.set', (_: any, e: any) => (store.set(e.key, e.value), { value: undefined }))
+  on('fs.read', () => ({ value: '{"version":"9.9.9"}' }))
+  mock.store(on)
   on('command.register', () => ({ value: undefined }))
   on('tool.register', (_: any, e: any) => {
     tools.push(e)
     return { value: { tool: e.name } }
   })
+  on('ui.log', () => ({ value: undefined }))
   on('ui.status', (_: any, e: any) => {
     status.push(e.text)
     return { value: undefined }
   })
-  on('process.run', async (_: any, e: any) => {
-    argvs.push([...e.argv])
+  on('process.run', async () => {
     if (models === 'missing') throw new Error('ENOENT')
     return { value: models }
   })
   // agyRun still answers with the old one-shot envelope; the stub replays it as agy's stream: the envelope as the `result` event.
   on('process.spawn', async function* (_: any, e: any) {
-    argvs.push([...e.argv])
-    const r = await agyRun([...e.argv])
+    const brief = JSON.parse(e.input).message.content
+    spawned.push({ argv: [...e.argv], brief })
+    const r = await agyRun(brief)
     let env: any
     try {
       env = JSON.parse(r.stdout)
@@ -110,13 +142,14 @@ async function boot(
     return { result: msg.slice(msg.indexOf(':\n\n') + 3) }
   }
   const delegate = (model: string, prompt: string, description = 'd') => call([{ model, description, prompt }])
-  const batch = (tasks: { model?: string; description: string; prompt: string }[]) => call(tasks)
-  const runs = () => argvs.filter(a => a[1] === '-p')
-  return { argvs, tools, status, delegate, batch, runs, submitted }
+  const batch = (tasks: { model?: string; description: string; prompt: string; addDirs?: string[] }[]) => call(tasks)
+  const runs = () => spawned
+  return { tools, status, delegate, batch, runs, submitted }
 }
+const log = async ($: any): Promise<string> => (await $.command.run({ command: 'gemini', args: 'log' })).text
 const text = (r: any): string => String(r?.result?.result ?? r?.result ?? '')
 
-test('1 model enum is the 7 slugs in order', async ($, on) => {
+test('1 model enum is the listed slugs in order', async ($, on) => {
   const t = await boot($, on)
   expect(t.tools.map((x: any) => x.name)).toEqual(['delegate', 'status'])
   expect(t.tools[0].inputSchema.properties.tasks.items.properties.model.enum).toEqual(['auto', ...SLUGS])
@@ -132,7 +165,9 @@ test('3 success returns pong with exact argv', async ($, on) => {
   const t = await boot($, on)
   const r = text(await t.delegate(MODEL, 'say pong'))
   expect(r.startsWith('pong')).toBe(true)
-  expect(t.runs()).toEqual([['agy', '-p', 'say pong', '--model', MODEL, '--output-format', 'stream-json']])
+  expect(t.runs()).toEqual([
+    { argv: ['agy', '--model', MODEL, '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands'], brief: 'say pong' },
+  ])
 })
 
 test('4 unknown model is refused without running', async ($, on) => {
@@ -171,13 +206,12 @@ test('8 null JSON does not throw', async ($, on) => {
   expect(typeof (r.result?.result ?? r.result)).toBe('string')
 })
 
-test('9 prompt limit: 30001 refused, 30000 runs', async ($, on) => {
+test('9 a brief past the Windows command-line cap goes in whole, off the command line', async ($, on) => {
   const t = await boot($, on)
-  const r = text(await t.delegate(MODEL, 'a'.repeat(30001)))
-  expect(r).toContain('30000')
-  expect(t.runs().length).toBe(0)
-  await t.delegate(MODEL, 'a'.repeat(30000))
-  expect(t.runs().length).toBe(1)
+  const brief = '{"q":"\\"x\\""}\n'.repeat(5000)
+  expect(text(await t.delegate(MODEL, brief)).startsWith('pong')).toBe(true)
+  expect(t.runs()[0]!.brief).toBe(brief)
+  expect(t.runs()[0]!.argv.join(' ').length).toBeLessThan(300)
 })
 
 test('10 soft-denied notices ride along on success', async ($, on) => {
@@ -193,7 +227,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     let next: Run = OK
     const t = await boot($, on, () => next)
     let ui = await $.ui.mount(BAND(surface))
-    expect((await ui.find({ type: 'Text', text: /ready · 7 models/ }))?.text).toMatch(/ready · 7 models/)
+    expect((await ui.find({ type: 'Text', text: /ready · 23 models/ }))?.text).toMatch(/ready · 23 models/)
     await ui.unmount()
 
     await t.delegate(MODEL, 'x', 'my label')
@@ -253,18 +287,18 @@ test('14 tasks in one call run in parallel and come back labelled', { timeoutMs:
   const t = await boot($, on, () => new Promise<Run>(res => gates.push(res)))
   const call = t.batch([
     { model: MODEL, description: 'first job', prompt: 'one' },
-    { model: 'gemini-4-argon-high', description: 'second job', prompt: 'two' },
+    { model: 'gemini-4-neon-high', description: 'second job', prompt: 'two' },
   ])
   // Both agy processes are started before either has answered.
   while (gates.length < 2) await new Promise(r => setTimeout(r, 5))
-  expect(t.runs().map(a => a[2])).toEqual(['one', 'two'])
+  expect(t.runs().map(r => r.brief)).toEqual(['one', 'two'])
 
   // The band lists each agent in flight on its own row, with its model.
   let ui = await $.ui.mount(BAND('terminal'))
   expect(await ui.find({ type: 'Text', text: /2 agents/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: 'first job' })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: 'second job' })).toBeTruthy()
-  expect(await ui.find({ type: 'Text', text: 'gemini-4-argon-high' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'gemini-4-neon-high' })).toBeTruthy()
   await ui.unmount()
 
   // A finished agent drops off; the one left shows on the single line.
@@ -282,7 +316,7 @@ test('14 tasks in one call run in parallel and come back labelled', { timeoutMs:
   gates[0]!({ ...OK, stdout: OK.stdout.replace('pong', 'first reply') })
   const r = text(await call)
   expect(r).toContain('## 1. first job (' + MODEL + ')')
-  expect(r).toContain('## 2. second job (gemini-4-argon-high)')
+  expect(r).toContain('## 2. second job (gemini-4-neon-high)')
   expect(r.indexOf('first reply')).toBeLessThan(r.indexOf('second reply'))
 })
 
@@ -311,18 +345,18 @@ test('17 auto: the arne judge picks family and effort from the brief', async ($,
   const t = await boot($, on)
   const go = async (model?: string) => {
     await t.batch([{ ...(model ? { model } : {}), description: 'd', prompt: 'find X' }])
-    return t.runs().at(-1)![4]
+    return t.runs().at(-1)!.argv[2]
   }
   expect(await go()).toBe('gemini-4-hydrogen-low')
   expect(asked[0].prompt).toBe('find X')
   verdict = '{"tier":"M","effort":"medium","reason":"edit"}'
-  expect(await go('auto')).toBe('gemini-4-argon-medium')
+  expect(await go('auto')).toBe('gemini-helium-medium')
   verdict = '{"tier":"L","effort":"low","reason":"race"}'
-  expect(await go()).toBe('gemini-4-argon-high') // L always runs at high
+  expect(await go()).toBe('gemini-4-neon-high') // L always runs at high
   verdict = 'no json here'
-  expect(await go()).toBe('gemini-4-argon-medium') // no verdict: M · medium
+  expect(await go()).toBe('gemini-helium-medium') // no verdict: M · medium
   verdict = '{"tier":"M","effort":"high","reason":"careful"}'
-  expect(await go()).toBe('gemini-4-argon-high')
+  expect(await go()).toBe('gemini-helium-high')
   expect(asked.length).toBe(5)
   await go(MODEL) // an explicit slug skips the judge
   expect(asked.length).toBe(5)
@@ -437,4 +471,70 @@ test('22 stream-json: tool steps are counted and the result event is the reply',
   const ui = await $.ui.mount(BAND('terminal'))
   expect(await ui.find({ type: 'Text', text: /1 tools/ })).toBeTruthy()
   await ui.unmount()
+})
+
+test('26 a family agy no longer lists is logged, and its tasks go to the next best one', async ($, on) => {
+  on('model.complete', () => ({ value: { text: '{"tier":"L","effort":"high","reason":"race"}', isAnswered: true } as any }))
+  const t = await boot($, on, undefined, { exitCode: 0, stderr: '', stdout: MODELS.split('\n').filter(l => !l.includes('neon')).join('\n') })
+  await t.batch([{ description: 'd', prompt: 'x' }])
+  expect(t.runs()[0]!.argv[2]).toBe('gemini-helium-high')
+  expect(await log($)).toContain('no neon model')
+})
+
+test('27 a task without a prompt or description refuses the call before anything runs', async ($, on) => {
+  const t = await boot($, on)
+  for (const bad of [{ description: 'b' }, { prompt: 'y' }, { description: 'b', prompt: '  ' }, null])
+    expect(text(await t.batch([{ description: 'a', prompt: 'x' }, bad as any]))).toContain('Task 2')
+  expect(t.runs().length).toBe(0)
+})
+
+test('28 one task that throws does not lose the others', async ($, on) => {
+  // A shape agy does not send today: reading it throws after the run.
+  const odd = { exitCode: 0, stderr: '', stdout: '{"status":"SUCCESS","response":"x","denied_actions":7}' }
+  const t = await boot($, on, brief => (brief === 'bad' ? odd : OK))
+  const r = text(await t.batch([
+    { model: MODEL, description: 'good job', prompt: 'good' },
+    { model: MODEL, description: 'bad job', prompt: 'bad' },
+  ]))
+  expect(r).toContain('pong')
+  expect(r).toContain('This task failed: ')
+})
+
+test('29 a usage write that fails keeps the reply and ends the run', async ($, on) => {
+  on('store.set', { key: 'usage' }, () => ({ deny: 'store is locked' }))
+  const t = await boot($, on)
+  expect(text(await t.delegate(MODEL, 'x'))).toContain('pong')
+  expect(text(await $.tool.call({ tool: 'mcp__GeminiClaude__status' } as any))).toContain('## Running (0)')
+  expect(await log($)).toContain('usage not saved')
+})
+
+test('30 five runs at once leave five usage rows and five log lines', async ($, on) => {
+  const t = await boot($, on)
+  await t.batch(Array.from({ length: 5 }, (_, i) => ({ model: MODEL, description: `job ${i}`, prompt: 'x' })))
+  const ui = await $.ui.mount(BAND('terminal'))
+  expect(await ui.find({ type: 'Text', text: /^5h 5 · / })).toBeTruthy()
+  await ui.unmount()
+  expect((await log($)).match(/run #\d+ ok/g)?.length).toBe(5)
+})
+
+test('31 only the folders a task lists are opened; paths in the brief are not', async ($, on) => {
+  const t = await boot($, on)
+  await t.batch([{ model: MODEL, description: 'd', prompt: 'Do NOT touch C:\\Users\\me\\.ssh\\id_rsa', addDirs: ['C:\\Program Files\\App', 'C:\\Users\\me\\.claude'] }])
+  expect(t.runs()[0]!.argv.slice(8)).toEqual(['--add-dir', 'C:\\Program Files\\App', '--add-dir', 'C:\\Users\\me\\.claude'])
+  expect(text(await t.batch([{ model: MODEL, description: 'd', prompt: 'x', addDirs: 'C:\\a' as any }]))).toContain('addDirs')
+})
+
+test('32 blocked actions are reported even when agy also replied', async ($, on) => {
+  const stdout = '{"status":"SUCCESS","response":"All fixed.","denied_actions":[{"action":"write_file"},{"action":"write_file"}]}'
+  const t = await boot($, on, () => ({ exitCode: 0, stdout, stderr: '' }))
+  const r = text(await t.delegate(MODEL, 'x'))
+  expect(r).toContain('All fixed.')
+  expect(r).toContain('agy was denied write_file.')
+})
+
+test('33 a subagent is refused: its reply would land in the main chat', async ($, on) => {
+  const t = await boot($, on)
+  const r = text(await $.tool.call({ tool: 'mcp__GeminiClaude__delegate', agentId: 'a1', tasks: [{ model: MODEL, description: 'd', prompt: 'x' }] } as any))
+  expect(r).toContain('main conversation')
+  expect(t.runs().length).toBe(0)
 })

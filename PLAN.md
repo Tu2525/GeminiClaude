@@ -1,16 +1,17 @@
 # Gemini subagents for Claude Code: plan
 
-The goal is for Gemini models, mainly Hydrogen as a cheaper stand-in for Haiku, to be offered next to Claude subagents. Claude picks Gemini itself for routine work; with `askOnSpawn` on, the user picks Claude or Gemini each time a subagent starts.
+The goal is for Gemini models, mainly Hydrogen as a cheaper stand-in for Haiku, to be offered next to Claude subagents. Claude picks Gemini itself for routine work.
 
 ## How it works
 
 - **agy** is Google's Antigravity CLI, a terminal coding agent. It is separate from the Antigravity IDE.
 - It signs in with the Google AI Pro plan, so it needs no API key and no proxy.
-- `agy -p "<task>" --model <slug> --output-format json` runs one task headless and returns a JSON envelope: `response`, `error`, `status`, `usage`.
+- `agy --model <slug> --input-format stream-json --output-format stream-json` runs one task headless: the brief is one JSON line on stdin (`{"event":"user","message":{"content":"…"}}`), and the reply is a stream of events ending in a `result` with `response`, `error`, `status`, `usage`.
 - Claude Code can't use Gemini as its own model. Instead, a **mod** hands tasks to agy.
 
-## Status (2026-11-24)
+## Status (2026-12-22)
 
+- [x] 0.1.7, from a whole-repo audit: auto routing moved off Argon, which `agy models` no longer lists; one task's failure no longer loses the batch; folders come from `addDirs`, not from paths found in the brief; usage and log writes no longer overwrite each other; blocked actions are always reported; subagents are refused; the brief goes in on stdin, so its length cap is gone; `askOnSpawn` removed, because it waited for agy inside the call. The version now lives only in `plugin.json`.
 - [x] 0.1.6: delegate runs in the background and replies come back via `$.prompt.submit`; `status` tool; run-end logging; `managerSession` removed. Tried live: a short batch's message started a new turn, and `status` showed the run in flight and finished. Not yet tried: a run over 17 minutes with the chat idle.
 
 - [x] Mod `GeminiClaude` written; it validates and type-checks.
@@ -23,7 +24,7 @@ The goal is for Gemini models, mainly Hydrogen as a cheaper stand-in for Haiku, 
 
 The source is in `GeminiClaude/`. It is installed from this folder as the marketplace plugin `GeminiClaude@GeminiClaude`, so every session (CLI and desktop) loads it; run `/reload-plugins` after edits. It has these files:
 
-- `.claude-plugin/plugin.json`: the manifest, plus two options, `askOnSpawn` and `autoHaiku` (both default off). With `autoHaiku` on, the arne judge reads each main-thread Agent brief and a tier-S one runs on Haiku.
+- `.claude-plugin/plugin.json`: the manifest, plus one option, `autoHaiku` (default off). With `autoHaiku` on, the arne judge reads each main-thread Agent brief and a tier-S one runs on Haiku.
 - `hooks/hooks.json`: points to `./register.tsx`.
 - `hooks/register.tsx`: all the logic.
 - `types/index.d.ts`: the state contract for the band's values.
@@ -31,11 +32,11 @@ The source is in `GeminiClaude/`. It is installed from this folder as the market
 What it does:
 
 1. **At session start** it runs `agy models` and registers the tool `mcp__GeminiClaude__delegate`. The tool's schema is always in the prompt and lists the models, and its description tells Claude to consider Gemini whenever it would spawn a subagent.
-2. **Before a main-thread Agent call** it asks "Claude (type) or Gemini model?", but only when `askOnSpawn` is turned on. By default Claude chooses Gemini itself, guided by a section the mod adds to the system prompt (`prompt.compose`). When asking, up to 3 models are offered, Hydrogen and Argon first, and you can type any other slug. If you pick Gemini, agy runs the task and its reply comes back as the subagent's result.
+2. **Claude chooses Gemini itself,** guided by a section the mod adds to the system prompt (`prompt.compose`).
 3. **Band above the prompt:** shows "ready · N models", the running run, or the last run's model, label, seconds, tokens and ✓/✗, with a Hide button; a new run un-hides it.
 4. **Parallel runs:** the tool takes a `tasks` list of 1 to 5 tasks and runs them at once in the background, one agy process each. The call returns at once (a blocking call sent the session nothing, and the desktop app ends a session after ~1000s of silence); a `$.clock.after` timer runs the batch and `$.prompt.submit` sends the replies back as one message, each under its task's heading, which starts a new turn. While several are in flight the band shows "N agents" and one row per agent (label and model); a finished one drops off.
-5. **Delegate checks:** the tool refuses a model slug not in `agy models` (in any task), an empty or over-long `tasks` list, and a brief over 30,000 characters.
-6. **arne routing:** a task with no `model` (or `"auto"`) is judged by arne's Haiku judge prompt (copied from `arne/hooks/backends.ts`, kept equal by hand). Tier S goes to Hydrogen, M and L to Argon, at the judge's effort (L always high); no verdict means Argon medium. The reply starts with `[arne: <slug>, <tier> · <effort> · <reason>]`. An explicit slug skips the judge.
+5. **Delegate checks:** the tool refuses a model slug not in `agy models` (in any task), an empty or over-long `tasks` list, a task without a description or prompt, and any call from a subagent (the replies would land in the main chat).
+6. **arne routing:** a task with no `model` (or `"auto"`) is judged by arne's Haiku judge prompt (copied from `arne/hooks/backends.ts`, kept equal by hand). Tier S goes to Hydrogen, M to Helium and L to Neon, at the judge's effort (L always high); no verdict means Helium medium. Google's model page calls Neon "the core reasoning model" and describes Helium as built for coding and subagent tasks. A family `agy models` does not list is logged at session start and replaced by another of the three. The reply starts with `[arne: <slug>, <tier> · <effort> · <reason>]`. An explicit slug skips the judge.
 7. **Live view:** the band shows the tool each agent is on, tool and thinking counts; `/gemini` or the band's Details button opens a side pane with every agent's tool-call history, tokens and thinking (finished runs keep the last 25 steps).
 8. **Status tool:** `mcp__GeminiClaude__status` returns each running agent's step, recent tools and reply so far (kept per run id in a module map, not state, since it changes per word), and the last 5 finished replies (in `recent`, cut to 4,000 characters).
 9. **Skipped:** subagents started by other subagents, `fork`, `web-fetch`, and any session where agy is missing. In that last case it only shows the status line "gemini: agy not found or signed out".
@@ -70,7 +71,6 @@ What it does:
 - **Shared working tree:** parallel runs edit the same folder, so give them files that don't overlap.
 - **No follow-ups:** a Gemini subagent can't be continued with SendMessage, and it starts with none of this conversation's context.
 - **Unpublished quota:** the Pro plan's limit resets every 5 hours up to a weekly cap, and Google gives no numbers.
-- **Brief length:** a brief over 30,000 characters is refused, because agy takes the prompt only as a command-line argument and Windows caps a command line at 32,767 characters. Put long context in a file and name it in the brief.
 - **Non-Gemini slugs:** `agy models` also lists Claude and GPT-OSS slugs and the mod offers whatever agy lists, though its wording says "Gemini".
 - **Claude models in agy:** Claude Sonnet and Opus 4.6 inside agy are removed on 2026-11-18. Don't build on them.
 

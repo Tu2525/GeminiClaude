@@ -6,8 +6,7 @@
     {
       "name": "GeminiClaude",
       "source": "./",
-      "description": "Offer Gemini models (Antigravity CLI, agy) alongside Claude subagents",
-      "version": "0.1.6"
+      "description": "Offer Gemini models (Antigravity CLI, agy) alongside Claude subagents"
     }
   ]
 }

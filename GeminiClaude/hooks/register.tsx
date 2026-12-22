@@ -10,19 +10,14 @@ const isOpen = atom({ plugin: 'GeminiClaude', key: 'isOpen' } as const, false)
 const isHidden = atom({ plugin: 'GeminiClaude', key: 'isHidden' } as const, false)
 const stepsShown = atom({ plugin: 'GeminiClaude', key: 'stepsShown' } as const, true)
 
-// Agent types a Gemini run can't stand in for: a fork needs this conversation,
-// web-fetch stands in for the WebFetch tool.
-const NEVER_ASK = new Set(['fork', 'web-fetch'])
-// ponytail: favours the two families named when this was written; edit to taste.
-const FAVOURITES = /hydrogen|argon/
+// Agent types autoHaiku leaves alone: a fork needs this conversation, web-fetch stands in for the WebFetch tool.
+const NEVER_HAIKU = new Set(['fork', 'web-fetch'])
 // ponytail: no time cap; runs are in the background, so a hung run stays "running" until the session ends. Add a $.clock cap if that bites.
 /// Tool steps kept per run; the band shows the last few, the pane all of them.
 const MAX_STEPS = 25
 const PANE = 'gemini-runs'
-// ponytail: keep in step with plugin.json by hand; no manifest read from a module.
-const VERSION = '0.1.6'
-// Windows caps a command line at 32767 characters, and agy takes the prompt only as an argument.
-const MAX_PROMPT = 30_000
+/// Read off plugin.json at session start.
+let version = ''
 // ponytail: a guess at what the plan's unpublished rate limit bears; raise it if runs don't get throttled.
 const MAX_PARALLEL = 5
 const MAX_RECENT = 5
@@ -47,7 +42,7 @@ const inOrder = <T,>(fn: () => Promise<T>): Promise<T> => {
   return next
 }
 
-type Task = { model?: string; description: string; prompt: string }
+type Task = { model?: string; description: string; prompt: string; addDirs?: string[] }
 type Tier = 'S' | 'M' | 'L'
 type Verdict = { tier: Tier; effort: 'low' | 'medium' | 'high'; reason: string }
 
@@ -60,14 +55,17 @@ M = normal coding, including multi-step or multi-file chores: edits, re-renders,
 L = only when the hard part is the thinking: architecture, a race or subtle bug, a security review.
 Many steps is not L: the model hands searches and grunt work to cheap subagents. When unsure, pick M.
 Effort is high when the prompt asks to think hard or be careful, or touches security.`
-// ponytail: arne's tiers onto Gemini families, Hydrogen as the Haiku stand-in; edit if Argon turns out weaker.
-const FAMILY: Record<Tier, string> = { S: 'hydrogen', M: 'argon', L: 'argon' }
+// arne's tiers onto Gemini families, by Google's own wording (antigravity.google/docs/models): Neon is "the core reasoning
+// model", Helium is for everyday coding and subagent tasks, Hydrogen is the Haiku stand-in. Families come and go: session start logs a missing one.
+const FAMILY: Record<Tier, string> = { S: 'hydrogen', M: 'helium', L: 'neon' }
+const inFamily = (slugs: string[], family: string) => slugs.filter(s => s.includes(`-${family}-`))
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
+    version = JSON.parse(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)).version
     // A reload mid-run would otherwise leave the band stuck on "running"; runs found here died with the last session.
     const lost = await read($, running)
-    await note($, `session start v${VERSION}${lost.length ? `; ${lost.length} run(s) died with the last session: ${lost.map(r => r.label).join(', ')}` : ''}`)
+    await note($, `session start v${version}${lost.length ? `; ${lost.length} run(s) died with the last session: ${lost.map(r => r.label).join(', ')}` : ''}`)
     await update($, running, () => [])
     await $.command.register({ name: 'gemini', description: 'Show the Gemini band again if hidden, and open the agent runs pane' })
     models = await listModels($)
@@ -76,6 +74,8 @@ export const register: Register = (on, options) => {
       $.ui.status('gemini: agy not found or signed out')
       return next(e)
     }
+    const missing = Object.values(FAMILY).filter(f => inFamily(models, f).length === 0)
+    if (missing.length) await note($, `no ${missing.join(' or ')} model listed, so auto uses another family: update FAMILY`)
     await $.tool.register({
       name: 'delegate',
       description:
@@ -87,6 +87,7 @@ export const register: Register = (on, options) => {
         `Takes 1 to ${MAX_PARALLEL} tasks: they run in parallel in the background, one agy process each. ` +
         'The call returns at once; the replies arrive together later as a message from the GeminiClaude plugin, ' +
         'which starts a new turn, so do not wait or poll for them. Give parallel tasks files that do not overlap. ' +
+        'Only the main conversation can call this, not a subagent. ' +
         `Models: ${models.join(', ')}. Leave model out (or "${AUTO}") to have the arne judge pick the model and effort from the brief.`,
       inputSchema: {
         type: 'object',
@@ -106,6 +107,11 @@ export const register: Register = (on, options) => {
                 },
                 description: { type: 'string', description: 'A short (3-5 word) description of the task' },
                 prompt: { type: 'string', description: 'The complete brief for the Gemini agent' },
+                addDirs: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Absolute folders outside the working directory the task needs; agy is denied the rest',
+                },
               },
               required: ['description', 'prompt'],
             },
@@ -162,7 +168,7 @@ export const register: Register = (on, options) => {
     }
     await update($, isHidden, () => false)
     await $.ui.open({ id: PANE, title: 'Gemini agents' })
-    return { text: `Gemini ${VERSION}: band shown, agents pane opened.` }
+    return { text: `Gemini ${version}: band shown, agents pane opened.` }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -206,7 +212,7 @@ export const register: Register = (on, options) => {
         {(await readLog($)).slice(-6).map(l => (
           <Text key={l.t + l.text} dimColor wrap="truncate-end">{new Date(l.t).toLocaleTimeString()} {l.text}</Text>
         ))}
-        <Text dimColor>GeminiClaude v{VERSION} · /gemini log for more</Text>
+        <Text dimColor>GeminiClaude v{version} · /gemini log for more</Text>
       </Box>
     )
   })
@@ -220,7 +226,7 @@ export const register: Register = (on, options) => {
       'For routine, self-contained work (searching, reading many files, simple edits, first-pass review), ' +
       'consider the mcp__GeminiClaude__delegate tool instead of a Claude subagent: write a complete brief, ' +
       'since it starts with no context, and review any diff it leaves. Prefer Claude for design-heavy or ' +
-      'conversation-dependent work. If the user names a Gemini model (hydrogen, argon, flash), use it; otherwise leave model out and the arne judge picks model and effort. ' +
+      'conversation-dependent work. If the user names a Gemini model (neon, carbon, helium, hydrogen), use it; otherwise leave model out and the arne judge picks model and effort. ' +
       `To have several Gemini agents work at once, list them as \`tasks\` in one call (up to ${MAX_PARALLEL}). ` +
       'A delegate call runs in the background and returns at once: the replies arrive later as a message from ' +
       'the GeminiClaude plugin that starts a new turn, so do not wait, sleep or poll; carry on or end your turn, ' +
@@ -230,9 +236,14 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', { tool: 'mcp__GeminiClaude__delegate' }, async ($, e) => {
+    // The replies come back as a prompt to the main conversation, so a subagent would never see them.
+    if (e.agentId !== undefined) return { result: 'Only the main conversation can delegate to Gemini: do this task yourself.' }
     const { tasks } = e as unknown as { tasks?: Task[] }
     if (!Array.isArray(tasks) || tasks.length === 0 || tasks.length > MAX_PARALLEL)
-      return { result: `Give 1 to ${MAX_PARALLEL} tasks in \`tasks\`, each with model, description and prompt.` }
+      return { result: `Give 1 to ${MAX_PARALLEL} tasks in \`tasks\`, each with description and prompt.` }
+    const filled = (s: unknown) => typeof s === 'string' && s.trim() !== ''
+    const bad = tasks.findIndex(t => !filled(t?.description) || !filled(t.prompt) || !(t.addDirs === undefined || (Array.isArray(t.addDirs) && t.addDirs.every(filled))))
+    if (bad >= 0) return { result: `Task ${bad + 1} needs a description and a prompt, and addDirs, when given, is a list of folders. Nothing was started.` }
     const unknown = tasks.find(t => t.model !== undefined && t.model !== AUTO && !models.includes(t.model))
     if (unknown) return { result: `Unknown model "${unknown.model}". Available: ${AUTO}, ${models.join(', ')}` }
     // A call that waited for agy sent the session nothing, and the desktop app ends a session after ~1000s of
@@ -242,12 +253,7 @@ export const register: Register = (on, options) => {
     const labels = tasks.map(t => t.description).join(', ')
     $.clock.after(1, () => {
       void (async () => {
-        let text: string
-        try {
-          text = await runTasks($, tasks)
-        } catch (err) {
-          text = `The batch failed: ${err instanceof Error ? err.message : String(err)}`
-        }
+        const text = await runTasks($, tasks)
         await note($, `batch #${id} done, sending replies`)
         await $.prompt.submit({ text: `Gemini batch #${id} finished (${labels}):\n\n${text}` })
       })()
@@ -262,54 +268,10 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
-    const type = e.subagent_type ?? 'general-purpose'
-    // Only the main thread's own spawns, never a subagent's.
-    if (e.agentId !== undefined || NEVER_ASK.has(type)) return next(e)
-    // autoHaiku: the arne judge reads the brief, and a trivial one runs on Haiku. A model Claude named stands.
-    if (options.autoHaiku === true && e.model === undefined && (await judge($, e.prompt))?.tier === 'S')
-      return next({ ...e, model: 'haiku' })
-    // Asking is off unless the user opts in: Claude picks Gemini itself, guided by the prompt.compose section.
-    if (options.askOnSpawn !== true || models.length === 0) return next(e)
-
-    const picks = [...models.filter(m => FAVOURITES.test(m)), ...models.filter(m => !FAVOURITES.test(m))].slice(0, 3)
-    const claude = `Claude (${type})`
-    let answer: string
-    try {
-      answer = await $.ui.ask(`Which model should run "${e.description}"?`, {
-        header: 'Subagent',
-        options: [claude, ...picks],
-      })
-    } catch {
-      return next(e) // dismissed, or nobody to ask
-    }
-    const model = answer.trim()
-    if (!models.includes(model)) return next(e)
-
-    const started = Date.now()
-    const text = await runAgy($, model, e.prompt, e.description)
-    return {
-      result: {
-        status: 'completed',
-        agentId: `gemini-${e.tool_use_id}`,
-        agentType: type,
-        resolvedModel: model,
-        prompt: e.prompt,
-        content: [{ type: 'text', text: `[ran on ${model} via agy, picked by the user]\n\n${text}` }],
-        totalToolUseCount: 0,
-        totalDurationMs: Date.now() - started,
-        totalTokens: 0,
-        usage: {
-          input_tokens: 0,
-          output_tokens: 0,
-          cache_creation_input_tokens: null,
-          cache_read_input_tokens: null,
-          server_tool_use: null,
-          service_tier: null,
-          cache_creation: null,
-        },
-        canContinueAgent: false,
-      },
-    }
+    // Only the main thread's own spawns, never a subagent's; a model Claude named stands.
+    const isLeftAlone = e.agentId !== undefined || e.model !== undefined || NEVER_HAIKU.has(e.subagent_type ?? '')
+    if (options.autoHaiku !== true || isLeftAlone) return next(e)
+    return next((await judge($, e.prompt))?.tier === 'S' ? { ...e, model: 'haiku' } : e)
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -444,17 +406,15 @@ async function judge($: EngineInterface, brief: string): Promise<Verdict | undef
   }
 }
 
-/// A verdict to an agy slug: the tier's family at the verdict's effort (L at high), else the nearest that exists.
+/// A verdict to an agy slug: the tier's family at the verdict's effort (L at high), else the nearest that exists, M's family first.
 function slugFor(v: Verdict | undefined, slugs: string[]): string {
   const { tier, effort } = v ?? { tier: 'M' as Tier, effort: 'medium' }
-  const family = slugs.filter(s => s.includes(FAMILY[tier]))
+  const family = [FAMILY[tier], FAMILY.M, FAMILY.L, FAMILY.S].map(f => inFamily(slugs, f)).find(f => f.length > 0) ?? slugs
   const want = tier === 'L' ? 'high' : effort
   return (
     family.find(s => s.endsWith(`-${want}`)) ??
     family.find(s => s.endsWith('-medium')) ??
-    family[0] ??
-    slugs.find(s => FAVOURITES.test(s)) ??
-    slugs[0]!
+    family[0]!
   )
 }
 
@@ -485,11 +445,17 @@ async function listModels($: EngineInterface): Promise<string[]> {
 async function runTasks($: EngineInterface, tasks: Task[]): Promise<string> {
   const replies = await Promise.all(
     tasks.map(async t => {
-      if (t.model !== undefined && t.model !== AUTO) return { model: t.model, text: await runAgy($, t.model, t.prompt, t.description) }
-      const v = await judge($, t.prompt)
-      const model = slugFor(v, models)
-      const text = await runAgy($, model, t.prompt, t.description)
-      return { model, text: `[arne: ${model}, ${v ? `${v.tier} · ${v.effort} · ${v.reason}` : 'judge gave no verdict, default'}]\n\n${text}` }
+      let model = t.model ?? AUTO
+      try {
+        if (model !== AUTO) return { model, text: await runAgy($, model, t) }
+        const v = await judge($, t.prompt)
+        model = slugFor(v, models)
+        const text = await runAgy($, model, t)
+        return { model, text: `[arne: ${model}, ${v ? `${v.tier} · ${v.effort} · ${v.reason}` : 'judge gave no verdict, default'}]\n\n${text}` }
+      } catch (err) {
+        // One task's failure is its own reply, so the others still arrive.
+        return { model, text: `This task failed: ${err instanceof Error ? err.message : String(err)}` }
+      }
     }),
   )
   if (replies.length === 1) return replies[0]!.text
@@ -497,7 +463,8 @@ async function runTasks($: EngineInterface, tasks: Task[]): Promise<string> {
 }
 
 /// Runs one headless agy task and answers its reply, or why it failed. The band above the prompt follows it.
-async function runAgy($: EngineInterface, model: string, prompt: string, label: string): Promise<string> {
+async function runAgy($: EngineInterface, model: string, task: Task): Promise<string> {
+  const label = task.description
   const started = Date.now()
   const id = ++seq
   let out: { text: string; ok: boolean; tokens?: number; thinking?: number; tools?: number; steps?: string[] } = { text: '', ok: false }
@@ -506,7 +473,7 @@ async function runAgy($: EngineInterface, model: string, prompt: string, label: 
     await inOrder(() => update($, running, runs => [...runs, { id, model, label, started, activity: 'starting…' }]))
     await update($, isHidden, () => false)
     await note($, `run #${id} start ${model}: ${label}`)
-    out = await callAgy($, model, prompt, patch, text => partial.set(id, text))
+    out = await callAgy($, model, task, patch, text => partial.set(id, text))
     return out.text
   } catch (err) {
     await note($, `run #${id} threw: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`)
@@ -529,7 +496,15 @@ const WINDOW = 5 * 3_600_000 // agy's quota window; the weekly cap is a week
 const WEEK = 7 * 24 * 3_600_000
 
 type Entry = { t: number; text: string }
-/// A rolling log kept in the store (the mod has no filesystem) and mirrored to the debug log; it never throws.
+/// Adds to a list in the store. Runs and other open sessions write it too, so a write that lost the race reads again and retries.
+async function append($: EngineInterface, key: string, item: Logged | Entry, max: number) {
+  for (let i = 0; i < 50; i++) {
+    const { value, version } = await $.store.get(key, { isVersioned: true })
+    const list = Array.isArray(value) ? value : []
+    if ((await $.store.set(key, [...list, item].slice(-max), { ifVersion: version })).isSet) return
+  }
+}
+/// A rolling log kept in the store and mirrored to the debug log; it never throws.
 async function readLog($: EngineInterface): Promise<Entry[]> {
   try {
     const v = await $.store.get('log')
@@ -541,7 +516,7 @@ async function readLog($: EngineInterface): Promise<Entry[]> {
 async function note($: EngineInterface, text: string) {
   try {
     $.ui.log(text, { to: 'debug' })
-    await $.store.set('log', [...(await readLog($)), { t: Date.now(), text: text.slice(0, 1500) }].slice(-200))
+    await append($, 'log', { t: Date.now(), text: text.slice(0, 1500) }, 200)
   } catch {
     // logging must never break a run
   }
@@ -553,22 +528,15 @@ async function readUsage($: EngineInterface): Promise<Logged[]> {
   return Array.isArray(v) ? (v as Logged[]).filter(x => x.t > Date.now() - WEEK) : []
 }
 async function logUsage($: EngineInterface, tokens: number, tools: number) {
-  await $.store.set('usage', [...(await readUsage($)), { t: Date.now(), tokens, tools }].slice(-500))
+  try {
+    await append($, 'usage', { t: Date.now(), tokens, tools }, 500)
+  } catch (err) {
+    await note($, `usage not saved: ${String(err)}`) // a lost count must not lose the reply
+  }
 }
 const sum = (xs: Logged[]) => ({ runs: xs.length, tokens: xs.reduce((a, x) => a + x.tokens, 0), tools: xs.reduce((a, x) => a + x.tools, 0) })
 const short = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n))
 const fmt = (u: ReturnType<typeof sum>) => `${u.runs} runs · ${short(u.tokens)} tokens · ${u.tools} tools`
-
-/// Headless agy auto-denies reads and writes outside its working directory. Any absolute Windows path
-/// named in the brief is added with --add-dir (a file adds its folder), so the brief just works.
-function addDirArgs(prompt: string): string[] {
-  const dirs = new Set<string>()
-  for (const m of prompt.matchAll(/[A-Za-z]:[/\x5c][^\s"'<>|*?`]*/g)) {
-    const p = m[0].replace(/[.,;:)\]]+$/, '').replace(/[/\x5c]+$/, '')
-    dirs.add(/[/\x5c][^/\x5c]*\.[A-Za-z0-9]+$/.test(p) ? p.replace(/[/\x5c][^/\x5c]*$/, '') : p)
-  }
-  return [...dirs].filter(d => d.length > 3).flatMap(d => ['--add-dir', d])
-}
 
 /// One line for a tool step: its name and the first string argument (a command, a path, a query).
 function describe(s: { tool_name?: string; tool_info?: { parameters?: Record<string, unknown> } }): string {
@@ -577,20 +545,16 @@ function describe(s: { tool_name?: string; tool_info?: { parameters?: Record<str
   return `${s.tool_name ?? 'tool'}${one ? ` ${one.length > 70 ? `${one.slice(0, 70)}…` : one}` : ''}`
 }
 
-/// Runs agy with `--output-format stream-json` and feeds each event to `patch`, so the band shows
+/// Runs agy with stream-json both ways: the brief goes in on stdin, which has no length cap (a Windows command line stops at 32767 characters).
+/// It feeds each event to `patch`, so the band shows
 /// the tool it is on, a token and thinking count, and the last few steps. Resolves with the final reply.
 async function callAgy(
   $: EngineInterface,
   model: string,
-  prompt: string,
+  task: Task,
   patch: (p: Partial<Run>) => Promise<unknown>,
   live: (text: string) => void,
 ): Promise<{ text: string; ok: boolean; tokens?: number; thinking?: number; tools?: number; steps?: string[] }> {
-  if (prompt.length > MAX_PROMPT)
-    return {
-      text: `The brief is ${prompt.length} characters, over the ${MAX_PROMPT} limit. Write the long part to a file in the working directory and name that file in a shorter brief.`,
-      ok: false,
-    }
   let buf = ''
   let err = ''
   let reply = ''
@@ -638,7 +602,11 @@ async function callAgy(
   }
   let code: number | null = null
   try {
-    const proc = $.process.spawn({ argv: [agy, '-p', prompt, '--model', model, '--output-format', 'stream-json', ...addDirArgs(prompt)] })
+    const proc = $.process.spawn({
+      // Slash commands are off so a brief that opens with a path ("/src/a.ts: …") is not read as one.
+      argv: [agy, '--model', model, '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', ...(task.addDirs ?? []).flatMap(d => ['--add-dir', d])],
+      input: `${JSON.stringify({ event: 'user', message: { content: task.prompt } })}\n`,
+    })
     await patch({ activity: 'thinking…' })
     for (;;) {
       const n = await proc.next()
@@ -670,12 +638,12 @@ async function callAgy(
     const why = final.error ? (typeof final.error === 'string' ? final.error : JSON.stringify(final.error)) : err.trim()
     return { text: `agy failed (${final.status ?? `exit ${code}`}): ${why}`, ok: false, tokens: total, thinking: think, tools, steps }
   }
-  const blocked = final.denied_actions?.map(a => a.action).filter(Boolean) ?? []
-  if (blocked.length && !(final.response ?? reply).trim())
-    return {
-      text: `agy was denied ${[...new Set(blocked)].join(', ')} and produced no output. Headless agy cannot ask for approval. Name the absolute folder it needs in the brief (it is added to the workspace), or add an allow-rule in ~/.gemini/antigravity-cli/settings.json.`,
-      ok: false, tokens: total, thinking: think, tools, steps,
-    }
-  const denied = err.trim() ? `\n\nagy notices (soft-denied actions show here):\n${err.trim()}` : ''
-  return { text: `${final.response ?? reply}${denied}`, ok: true, tokens: total, thinking: think, tools, steps }
+  const body = final.response ?? reply
+  const blocked = [...new Set(final.denied_actions?.map(a => a.action).filter(Boolean))].join(', ')
+  const denied = blocked
+    ? `agy was denied ${blocked}. Headless agy cannot ask for approval: pass the folder it needs in addDirs, or add an allow-rule in ~/.gemini/antigravity-cli/settings.json.`
+    : ''
+  if (denied && !body.trim()) return { text: `No output: ${denied}`, ok: false, tokens: total, thinking: think, tools, steps }
+  const notices = err.trim() ? `agy notices (soft-denied actions show here):\n${err.trim()}` : ''
+  return { text: [body, denied, notices].filter(Boolean).join('\n\n'), ok: true, tokens: total, thinking: think, tools, steps }
 }

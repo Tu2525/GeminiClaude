@@ -6,27 +6,27 @@ Use it to keep Claude usage for the work that needs Claude. Searches across many
 
 ```
 ✦ Gemini running  3 agents                               Hide
-› Pre-publish secrets scan          gemini-3.8-flash-medium
-› Review band render hook           gemini-4-argon-medium
+› Pre-publish secrets scan          gemini-4-hydrogen-medium
+› Review band render hook           gemini-helium-medium
 › Check PLAN.md against code        gemini-4-hydrogen-low
 ```
 
 ## What you get
 
-- **A `delegate` tool for Claude.** Claude calls `mcp__GeminiClaude__delegate` with a model, a short label and a complete brief. The plugin also adds a short section to the system prompt so Claude knows to weigh Gemini whenever it would start a subagent.
+- **A `delegate` tool for Claude.** Claude calls `mcp__GeminiClaude__delegate` with a short label, a complete brief and, if it wants a specific one, a model. The plugin also adds a short section to the system prompt so Claude knows to weigh Gemini whenever it would start a subagent.
 - **Parallel runs.** One call takes up to 5 tasks and runs them at the same time, one `agy` process each. The call returns at once; the replies arrive together later as one message, each under its task's heading.
 - **Background runs.** `delegate` returns at once, so a long search never holds the chat (a blocking call used to get the session stopped by the desktop app after about 17 idle minutes). When a batch finishes, its replies arrive as a message from the plugin and start a new turn.
 - **A `status` tool for Claude.** `mcp__GeminiClaude__status` shows each running agent's current step, recent tool steps and reply so far, plus the last 5 finished replies, so Claude can check in before the replies arrive.
 - **A run log.** `/gemini log` prints the last 40 lines: each batch and run starting, how its stream ended (exit code, result status, stderr), and its time and tokens.
 - **A band above the prompt.** It shows which Gemini agents are running, then the last run's model, time, tokens and whether it succeeded. Press Hide to put it away; the next run brings it back.
-- **An optional picker.** Turn on `askOnSpawn` and you are asked "Claude or Gemini?" each time Claude starts a subagent.
+- **Automatic model choice.** When Claude names no model, a quick Haiku check rates the task: lookups go to Hydrogen, normal coding to Helium, hard thinking to Neon. If your plan lacks one of them, another of the three is used and `/gemini log` says so.
 
 ## Requirements
 
 - Claude Code with plugin hooks modules (mods).
 - `agy`, the Antigravity CLI, installed and signed in with a Google account whose plan includes it. No API key is needed.
 
-Tested on Windows 11 with agy 1.5.9. Other platforms should work wherever `agy` is on the `PATH`, but are untested.
+Tested on Windows 11 with agy 1.6.1. The brief goes in with `--input-format stream-json`, so `agy` must support that option. Other platforms should work wherever `agy` is on the `PATH`, but are untested.
 
 ## Install
 
@@ -79,10 +79,10 @@ Start a new Claude Code session afterwards. If `agy` is missing or signed out, t
 Ask Claude in plain words:
 
 - "Have Gemini find every caller of `parseConfig`."
-- "Get a first-pass review of this diff from argon."
+- "Get a first-pass review of this diff from neon."
 - "Run three Gemini agents at once: one per package, each listing its unused exports."
 
-Claude also picks Gemini by itself for routine, self-contained work. Name a model family (hydrogen, argon, flash) and it uses that one. The models offered are whatever `agy models` lists for your account.
+Claude also picks Gemini by itself for routine, self-contained work. Name a model family (neon, carbon, helium, hydrogen) and it uses that one. The models offered are whatever `agy models` lists for your account.
 
 Each Gemini run starts cold: it sees the working directory but nothing of your conversation, so Claude has to write it a complete brief. Its edits land in your working tree, and Claude is told to review the diff before relying on it.
 
@@ -90,7 +90,6 @@ Each Gemini run starts cold: it sees the working directory but nothing of your c
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `askOnSpawn` | off | Before a Claude subagent starts, asks whether to run it on a Gemini model instead. Offers up to three models, Hydrogen and Argon first. |
 | `autoHaiku` | off | Before a Claude subagent starts, judges its brief and runs a trivial one (a lookup, a search, a small edit) on Haiku, without asking. A model Claude names is kept. |
 
 ## Limits
@@ -100,10 +99,10 @@ Each Gemini run starts cold: it sees the working directory but nothing of your c
 - **No total time cap per task.** A run lasts as long as agy keeps going. Since runs are in the background, a long one no longer trips the desktop app's ~17-minute idle stop; a run that hangs stays "running" in the band until the session ends.
 - **5 tasks per call.** This is a guess at what the plan's rate limit bears, since Google does not publish it. It is one constant, `MAX_PARALLEL`, in [register.tsx](GeminiClaude/hooks/register.tsx).
 - **Parallel only inside one call.** Claude Code runs a plugin tool's calls one at a time, so two separate `delegate` calls run back to back.
-- **Folders outside the working directory.** Headless `agy` is denied reads and writes there. Name the absolute path in the brief and the plugin adds that folder to the run with `--add-dir`. If a run is still denied, the reply says so instead of coming back empty.
+- **Folders outside the working directory.** Headless `agy` is denied reads and writes there. Claude lists the folders a task needs in its `addDirs`, and the plugin passes each to the run with `--add-dir`; a path that is only named in the brief opens nothing. If a run is denied something, the reply says so.
 - **One working tree.** Parallel tasks edit the same folder, so give them files that do not overlap.
 - **No follow-ups.** A Gemini run cannot be continued; a second question is a new run.
-- **Briefs up to 30,000 characters.** `agy` takes the prompt as a command-line argument. Put long context in a file and name it in the brief.
+- **Main conversation only.** A Claude subagent cannot call `delegate`, because the replies arrive in the main chat.
 - **Not only Gemini.** `agy models` can list other vendors' models too, and the plugin offers whatever it lists.
 
 ## How it works
@@ -111,7 +110,7 @@ Each Gemini run starts cold: it sees the working directory but nothing of your c
 The plugin is one hooks module, [GeminiClaude/hooks/register.tsx](GeminiClaude/hooks/register.tsx).
 
 1. At session start it runs `agy models` and registers the `delegate` tool with those slugs.
-2. For each task it runs `agy -p "<brief>" --model <slug> --output-format json` and reads the JSON envelope: the reply, any error, and token usage.
+2. For each task it runs `agy --model <slug> --input-format stream-json --output-format stream-json`, sends the brief on standard input, and reads the event stream: tool steps, the reply, any error, and token usage.
 3. A failed run comes back to Claude as a plain explanation, not as a silent empty reply.
 
 [PLAN.md](PLAN.md) has the design notes and the reasons behind each choice.

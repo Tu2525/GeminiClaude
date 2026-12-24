@@ -97,7 +97,9 @@ async function boot(
   on('env.get', (_: any, e: any) => ({ value: e.name === 'HOME' || e.name === 'USERPROFILE' ? '/home/me' : LOCAL }))
   /** The person's answer to a folder question, and the questions put to them. */
   const person = { answer: 'Allow', asked: [] as string[], submitFails: false }
-  on('fs.stat', (_: any, e: any) => ({ value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: e.path.replace('/link-home', '/home/me') } }))
+  // Windows adds a drive and backslashes to these POSIX fixtures; take them off again.
+  const posix = (p: string) => p.replace(/^[A-Za-z]:(?=[\\/])/, '').replace(/\\/g, '/')
+  on('fs.stat', (_: any, e: any) => ({ value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: posix(e.path).replace('/link-home', '/home/me') } }))
   on('tool.call', { tool: 'AskUserQuestion' }, (_: any, e: any) => {
     const q = e.questions[0].question
     person.asked.push(q)

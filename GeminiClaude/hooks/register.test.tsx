@@ -65,7 +65,7 @@ const FAIL = {
   stdout:
     '{"conversation_id":"","status":"ERROR","response":"","error":"boom happened","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}',
 }
-type Run = { exitCode: number; stdout: string; stderr: string }
+type Run = { exitCode: number; stdout: string; stderr: string; chunks?: string[] }
 const MODEL = 'gemini-4-hydrogen-low'
 const LOCAL = 'C:\\L'
 const BAND = (surface: 'terminal' | 'desktop') =>
@@ -94,7 +94,15 @@ async function boot(
   const spawned: { argv: string[]; brief: string }[] = []
   const tools: any[] = []
   const status: (string | undefined)[] = []
-  on('env.get', () => ({ value: LOCAL }))
+  on('env.get', (_: any, e: any) => ({ value: e.name === 'HOME' || e.name === 'USERPROFILE' ? '/home/me' : LOCAL }))
+  /** The person's answer to a folder question, and the questions put to them. */
+  const person = { answer: 'Allow', asked: [] as string[], submitFails: false }
+  on('fs.stat', (_: any, e: any) => ({ value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: e.path.replace('/link-home', '/home/me') } }))
+  on('tool.call', { tool: 'AskUserQuestion' }, (_: any, e: any) => {
+    const q = e.questions[0].question
+    person.asked.push(q)
+    return { result: { questions: e.questions, answers: { [q]: person.answer } } }
+  })
   on('fs.read', () => ({ value: '{"version":"9.9.9"}' }))
   mock.store(on)
   on('command.register', () => ({ value: undefined }))
@@ -116,6 +124,10 @@ async function boot(
     const brief = JSON.parse(e.input).message.content
     spawned.push({ argv: [...e.argv], brief })
     const r = await agyRun(brief)
+    if (r.chunks) {
+      for (const text of r.chunks) yield { stream: 'stdout', text }
+      return { value: { code: r.exitCode, signal: null } }
+    }
     let env: any
     try {
       env = JSON.parse(r.stdout)
@@ -127,7 +139,7 @@ async function boot(
   })
   const clock = mock.clock(on)
   const submitted: string[] = []
-  on('prompt.submit', (_: any, e: any) => (submitted.push(e.text), { text: e.text }))
+  on('prompt.submit', (_: any, e: any) => (person.submitFails ? { drop: 'busy' } : (submitted.push(e.text), { text: e.text })))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   /** Calls delegate. A started batch runs on the clock; this answers the replies its message carries, header cut. */
@@ -144,7 +156,7 @@ async function boot(
   const delegate = (model: string, prompt: string, description = 'd') => call([{ model, description, prompt }])
   const batch = (tasks: { model?: string; description: string; prompt: string; addDirs?: string[] }[]) => call(tasks)
   const runs = () => spawned
-  return { tools, status, delegate, batch, runs, submitted }
+  return { tools, status, delegate, batch, runs, submitted, person, call, clock }
 }
 const log = async ($: any): Promise<string> => (await $.command.run({ command: 'gemini', args: 'log' })).text
 const text = (r: any): string => String(r?.result?.result ?? r?.result ?? '')
@@ -527,9 +539,9 @@ test('30 five runs at once leave five usage rows and five log lines', async ($, 
 
 test('31 only the folders a task lists are opened; paths in the brief are not', async ($, on) => {
   const t = await boot($, on)
-  await t.batch([{ model: MODEL, description: 'd', prompt: 'Do NOT touch C:\\Users\\me\\.ssh\\id_rsa', addDirs: ['C:\\Program Files\\App', 'C:\\Users\\me\\.claude'] }])
-  expect(t.runs()[0]!.argv.slice(8)).toEqual(['--add-dir', 'C:\\Program Files\\App', '--add-dir', 'C:\\Users\\me\\.claude'])
-  expect(text(await t.batch([{ model: MODEL, description: 'd', prompt: 'x', addDirs: 'C:\\a' as any }]))).toContain('addDirs')
+  await t.batch([{ model: MODEL, description: 'd', prompt: 'Do NOT touch /home/me/.ssh/id_rsa', addDirs: ['/opt/Program Files/App', '/srv/data'] }])
+  expect(t.runs()[0]!.argv.slice(8)).toEqual(['--add-dir', '/opt/Program Files/App', '--add-dir', '/srv/data'])
+  expect(text(await t.batch([{ model: MODEL, description: 'd', prompt: 'x', addDirs: '/a' as any }]))).toContain('addDirs')
 })
 
 test('32 blocked actions are reported even when agy also replied', async ($, on) => {
@@ -545,4 +557,95 @@ test('33 a subagent is refused: its reply would land in the main chat', async ($
   const r = text(await $.tool.call({ tool: 'mcp__GeminiClaude__delegate', agentId: 'a1', tasks: [{ model: MODEL, description: 'd', prompt: 'x' }] } as any))
   expect(r).toContain('main conversation')
   expect(t.runs().length).toBe(0)
+})
+
+for (const [label, out] of [
+  ['an ERROR status with exit 0', { exitCode: 0, stdout: '{"status":"ERROR","response":"half"}', stderr: '' }],
+  ['a CANCELLED status', { exitCode: 0, stdout: '{"status":"CANCELLED","response":""}', stderr: '' }],
+  ['a process killed by a signal', { exitCode: null as any, stdout: '{"status":"SUCCESS","response":"partial"}', stderr: '' }],
+] as const)
+  test(`34 ${label} is a failure`, async ($, on) => {
+    const t = await boot($, on, () => out)
+    expect(text(await t.delegate(MODEL, 'x'))).toContain('agy failed')
+    expect(text(await $.tool.call({ tool: 'mcp__GeminiClaude__status' } as any))).toContain('), failed in')
+  })
+
+test('35 the cap counts runs from every call still in flight', { timeoutMs: 20000 }, async ($, on) => {
+  const gates: ((r: Run) => void)[] = []
+  const t = await boot($, on, () => new Promise<Run>(res => gates.push(res)))
+  const job = (i: number) => ({ model: MODEL, description: `j${i}`, prompt: 'x' })
+  const first = t.batch([1, 2, 3, 4].map(job))
+  while (gates.length < 4) await new Promise(r => setTimeout(r, 5))
+  const refused = text(await $.tool.call({ tool: 'mcp__GeminiClaude__delegate', tasks: [job(5), job(6)] } as any))
+  expect(refused).toContain('4 already running')
+  expect(refused).toContain('Nothing was started')
+  gates.forEach(g => g(OK))
+  await first
+  const later = t.batch([job(7), job(8)])
+  while (gates.length < 6) await new Promise(r => setTimeout(r, 5))
+  gates.slice(4).forEach(g => g(OK))
+  expect(text(await later)).toContain('j7')
+})
+
+test('36 autoHaiku leaves an agent that may name its own model alone', { options: { autoHaiku: true } }, async ($, on) => {
+  const spawned: any[] = []
+  on('model.complete', () => ({ value: { text: '{"tier":"S","effort":"low","reason":"a lookup"}', isAnswered: true } as any }))
+  on('tool.call', { tool: 'Agent' }, (_: any, e: any) => (spawned.push(e), { result: 'ran' }))
+  await boot($, on)
+  for (const subagent_type of ['reviewer', 'Explore', 'general-purpose'])
+    await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'find x', subagent_type } as any)
+  expect(spawned.map(e => e.model)).toEqual([undefined, undefined, 'haiku'])
+})
+
+const withDirs = (...addDirs: string[]) => [{ model: MODEL, description: 'd', prompt: 'x', addDirs }]
+
+test('37 folders outside the project need the person, once per call', async ($, on) => {
+  const t = await boot($, on)
+  t.person.answer = 'Deny'
+  expect(text(await t.batch(withDirs('/srv/data')))).toContain('did not allow')
+  expect(t.runs().length).toBe(0)
+  t.person.answer = 'Allow'
+  await t.batch(withDirs('/srv/data'))
+  expect(t.runs().length).toBe(1)
+  expect(t.person.asked.length).toBe(2)
+  expect(t.person.asked[1]).toContain('/srv/data')
+})
+
+for (const dir of ['/', '/home', '/home/me', '/link-home', '/home/me/.ssh', '/home/me/.claude/x', 'relative/dir'])
+  test(`38 the folder ${dir} is refused without asking`, async ($, on) => {
+    const t = await boot($, on)
+    expect(text(await t.batch(withDirs(dir)))).toContain('Nothing was started')
+    expect(t.person.asked.length).toBe(0)
+    expect(t.runs().length).toBe(0)
+  })
+
+test('39 the tool declares that it runs code and says where files go', async ($, on) => {
+  const t = await boot($, on)
+  expect(t.tools[0].runsCode).toBe(true)
+  expect(t.tools[0].description).toContain('sent to Google')
+})
+
+test('40 the pane and /gemini show the running count and allowed folders', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  const t = await boot($, on)
+  await t.batch(withDirs('/srv/data'))
+  expect((await $.command.run({ command: 'gemini', args: '' } as any)).text).toContain('agents pane opened')
+  const ui = await $.ui.mount({ plugin: 'GeminiClaude', component: 'Pane', requestId: 'gemini-runs', surface: 'desktop', props: { title: 't', bodyColumns: 80, placement: 'side', scroll: { offset: 0, bodyRows: 20 }, view: {} } } as any)
+  expect(await ui.find({ type: 'Text', text: /0 of 5 running/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /\/srv\/data/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('41 replies that cannot be sent are logged', async ($, on) => {
+  const t = await boot($, on)
+  t.person.submitFails = true
+  await $.tool.call({ tool: 'mcp__GeminiClaude__delegate', tasks: [{ model: MODEL, description: 'd', prompt: 'x' }] } as any)
+  await t.clock.advance(1)
+  while (!(await log($)).includes('replies not sent')) await new Promise(r => setTimeout(r, 5))
+})
+
+test('42 a stream line split across chunks is read whole', async ($, on) => {
+  const line = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'whole' } })
+  const t = await boot($, on, () => ({ exitCode: 0, stdout: '', stderr: '', chunks: [line.slice(0, 20), line.slice(20) + '\n'] }))
+  expect(text(await t.delegate(MODEL, 'x'))).toContain('whole')
 })

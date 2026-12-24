@@ -14,12 +14,16 @@ Use it to keep Claude usage for the work that needs Claude. Searches across many
 ## What you get
 
 - **A `delegate` tool for Claude.** Claude calls `mcp__GeminiClaude__delegate` with a short label, a complete brief and, if it wants a specific one, a model. The plugin also adds a short section to the system prompt so Claude knows to weigh Gemini whenever it would start a subagent.
-- **Parallel runs.** One call takes up to 5 tasks and runs them at the same time, one `agy` process each. The call returns at once; the replies arrive together later as one message, each under its task's heading.
+- **Parallel runs.** One call takes up to 5 tasks and runs them at the same time, one `agy` process each. Their replies arrive together as one message, each under its task's heading.
 - **Background runs.** `delegate` returns at once, so a long search never holds the chat (a blocking call used to get the session stopped by the desktop app after about 17 idle minutes). When a batch finishes, its replies arrive as a message from the plugin and start a new turn.
 - **A `status` tool for Claude.** `mcp__GeminiClaude__status` shows each running agent's current step, recent tool steps and reply so far, plus the last 5 finished replies, so Claude can check in before the replies arrive.
 - **A run log.** `/gemini log` prints the last 40 lines: each batch and run starting, how its stream ended (exit code, result status, stderr), and its time and tokens.
 - **A band above the prompt.** It shows which Gemini agents are running, then the last run's model, time, tokens and whether it succeeded. Press Hide to put it away; the next run brings it back.
 - **Automatic model choice.** When Claude names no model, a quick Haiku check rates the task: lookups and normal coding go to Helium, hard thinking to Neon. If your plan lacks one of them, another family is used (Hydrogen first in place of Helium) and `/gemini log` says so.
+
+## Your code goes to Google
+
+Whatever a run reads, in your working folder or an allowed one, is sent to Google to run the model. That includes files such as `.env` if a run opens them. Keep secrets out of folders you delegate in, or deny them in `agy`'s permissions.
 
 ## Requirements
 
@@ -90,16 +94,15 @@ Each Gemini run starts cold: it sees the working directory but nothing of your c
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `autoHaiku` | off | Before a Claude subagent starts, judges its brief and runs a trivial one (a lookup, a search, a small edit) on Haiku, without asking. A model Claude names is kept. |
+| `autoHaiku` | off | Before a general-purpose Claude subagent starts, judges its brief and runs a trivial one (a lookup, a search, a small edit) on Haiku, without asking. A model Claude names, and any other agent type, is left alone. |
 
 ## Limits
 
 - **Status keeps 4,000 characters per reply,** from the end. The full reply is in the batch's message. Text written while a run is in flight is lost on a reload.
 - **Replies come later.** A `delegate` call returns at once and the batch runs in the background. When its last task finishes, the replies arrive as one message from the plugin, which starts a new turn. A `/reload-plugins` mid-batch loses that batch.
 - **No total time cap per task.** A run lasts as long as agy keeps going. Since runs are in the background, a long one no longer trips the desktop app's ~17-minute idle stop; a run that hangs stays "running" in the band until the session ends.
-- **5 tasks per call.** This is a guess at what the plan's rate limit bears, since Google does not publish it. It is one constant, `MAX_PARALLEL`, in [register.tsx](GeminiClaude/hooks/register.tsx).
-- **Parallel only inside one call.** Claude Code runs a plugin tool's calls one at a time, so two separate `delegate` calls run back to back.
-- **Folders outside the working directory.** Headless `agy` is denied reads and writes there. Claude lists the folders a task needs in its `addDirs`, and the plugin passes each to the run with `--add-dir`; a path that is only named in the brief opens nothing. If a run is denied something, the reply says so.
+- **5 runs at once,** across all calls; a call that would go over is refused. This is a guess at what the plan's rate limit bears, since Google does not publish it. It is one constant, `MAX_PARALLEL`, in [register.tsx](GeminiClaude/hooks/register.tsx).
+- **Folders outside the working directory.** Headless `agy` is denied reads and writes there. Claude lists the folders a task needs in its `addDirs`. You are asked before they are opened, and the plugin passes each to the run with `--add-dir`. Whole drives, your home folder and anything above it, and `.ssh`, `.aws`, `.gnupg`, `.claude` and `.git` folders are refused, though a listed folder is not searched for key files inside it; a path that is only named in the brief opens nothing. If a run is denied something, the reply says so.
 - **One working tree.** Parallel tasks edit the same folder, so give them files that do not overlap.
 - **No follow-ups.** A Gemini run cannot be continued; a second question is a new run.
 - **Main conversation only.** A Claude subagent cannot call `delegate`, because the replies arrive in the main chat.

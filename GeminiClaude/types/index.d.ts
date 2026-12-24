@@ -17,6 +17,6 @@ export type Run = {
 
 declare module 'claude-code' {
   interface PluginState {
-    GeminiClaude: { running: Run[]; recent: Run[]; isOpen: boolean; isHidden: boolean; stepsShown: boolean }
+    GeminiClaude: { running: Run[]; recent: Run[]; isOpen: boolean; isHidden: boolean; stepsShown: boolean; allowed: string[] }
   }
 }

@@ -10,8 +10,14 @@ const isOpen = atom({ plugin: 'GeminiClaude', key: 'isOpen' } as const, false)
 const isHidden = atom({ plugin: 'GeminiClaude', key: 'isHidden' } as const, false)
 const stepsShown = atom({ plugin: 'GeminiClaude', key: 'stepsShown' } as const, true)
 
-// Agent types autoHaiku leaves alone: a fork needs this conversation, web-fetch stands in for the WebFetch tool.
-const NEVER_HAIKU = new Set(['fork', 'web-fetch'])
+// autoHaiku only moves agents that are known to take the session's model: any other type may name its own in its definition.
+const HAIKU_OK = new Set(['', 'general-purpose', 'claude'])
+/** Folders the person has allowed this session, for the pane. */
+const allowed = atom({ plugin: 'GeminiClaude', key: 'allowed' } as const, [])
+/** Never opened to agy: credentials, and Claude's and git's own folders. */
+const PRIVATE = new Set(['.ssh', '.aws', '.gnupg', '.claude', '.git'])
+/** Runs accepted and not yet finished, across every call. */
+let active = 0
 // ponytail: no time cap; runs are in the background, so a hung run stays "running" until the session ends. Add a $.clock cap if that bites.
 /// Tool steps kept per run; the band shows the last few, the pane all of them.
 const MAX_STEPS = 25
@@ -89,6 +95,7 @@ export const register: Register = (on, options) => {
         'The call returns at once; the replies arrive together later as a message from the GeminiClaude plugin, ' +
         'which starts a new turn, so do not wait or poll for them. Give parallel tasks files that do not overlap. ' +
         'Only the main conversation can call this, not a subagent. ' +
+        `At most ${MAX_PARALLEL} run at once across all calls. What a run reads is sent to Google. The user is asked before folders in addDirs are opened. ` +
         `Models: ${models.join(', ')}. Leave model out (or "${AUTO}") to have the arne judge pick the model and effort from the brief.`,
       inputSchema: {
         type: 'object',
@@ -121,6 +128,7 @@ export const register: Register = (on, options) => {
         required: ['tasks'],
       },
       isDeferred: false,
+      runsCode: true,
     })
     await $.tool.register({
       name: 'status',
@@ -177,6 +185,7 @@ export const register: Register = (on, options) => {
     const runs = await read($, running)
     const done = await read($, recent)
     const show = await read($, stepsShown)
+    const folders = await read($, allowed)
     const one = (r: Run, live: boolean) => (
       <Box key={`${live ? 'r' : 'd'}-${r.id ?? r.label}-${r.started ?? ''}`} flexDirection="column">
         <Box flexDirection="row" gap={1}>
@@ -207,6 +216,11 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column" rowGap={1}>
         {runs.length === 0 && done.length === 0 && <Text dimColor>No Gemini runs yet.</Text>}
+        <Box flexDirection="column">
+          <Text dimColor>{runs.length} of {MAX_PARALLEL} running</Text>
+          <Text dimColor>Folders allowed outside the project: {folders.length ? '' : 'none'}</Text>
+          {folders.map(f => <Text key={f} dimColor wrap="truncate-end">{f}</Text>)}
+        </Box>
         <Button key="steps" plain label={show ? '▴ collapse steps' : '▾ expand steps'} onPress={() => update($, stepsShown, s => !s)} />
         {runs.map(r => one(r, true))}
         {done.map(r => one(r, false))}
@@ -247,6 +261,15 @@ export const register: Register = (on, options) => {
     if (bad >= 0) return { result: `Task ${bad + 1} needs a description and a prompt, and addDirs, when given, is a list of folders. Nothing was started.` }
     const unknown = tasks.find(t => t.model !== undefined && t.model !== AUTO && !models.includes(t.model))
     if (unknown) return { result: `Unknown model "${unknown.model}". Available: ${AUTO}, ${models.join(', ')}` }
+    // Reserved before the first await, so two calls can't both take the last places.
+    if (active + tasks.length > MAX_PARALLEL)
+      return { result: `${active} already running and the limit is ${MAX_PARALLEL}. Nothing was started: send fewer tasks, or wait for a batch's replies.` }
+    active += tasks.length
+    const checked = await openFolders($, tasks)
+    if (typeof checked === 'string') {
+      active -= tasks.length
+      return { result: `${checked} Nothing was started.` }
+    }
     // A call that waited for agy sent the session nothing, and the desktop app ends a session after ~1000s of
     // silence. So the call returns at once; the batch runs on a timer, outside this dispatch, and its
     // replies come back as a prompt of their own, which starts a turn once the session is idle.
@@ -254,9 +277,15 @@ export const register: Register = (on, options) => {
     const labels = tasks.map(t => t.description).join(', ')
     $.clock.after(1, () => {
       void (async () => {
-        const text = await runTasks($, tasks)
+        const text = await runTasks($, checked)
         await note($, `batch #${id} done, sending replies`)
-        await $.prompt.submit({ text: `Gemini batch #${id} finished (${labels}):\n\n${text}` })
+        try {
+          const sent = await $.prompt.submit({ text: `Gemini batch #${id} finished (${labels}):\n\n${text}` })
+          if (sent.drop !== undefined) throw new Error(sent.drop)
+        } catch (err) {
+          $.ui.status(`gemini: batch #${id} replies not sent, ask for gemini status`)
+          await note($, `batch #${id} replies not sent: ${String(err)}`)
+        }
       })()
     })
     await note($, `batch #${id} started in the background: ${labels}`)
@@ -270,7 +299,7 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
     // Only the main thread's own spawns, never a subagent's; a model Claude named stands.
-    const isLeftAlone = e.agentId !== undefined || e.model !== undefined || NEVER_HAIKU.has(e.subagent_type ?? '')
+    const isLeftAlone = e.agentId !== undefined || e.model !== undefined || !HAIKU_OK.has(e.subagent_type ?? '')
     if (options.autoHaiku !== true || isLeftAlone) return next(e)
     return next((await judge($, e.prompt))?.tier === 'S' ? { ...e, model: 'haiku' } : e)
   })
@@ -442,6 +471,39 @@ async function listModels($: EngineInterface): Promise<string[]> {
   return []
 }
 
+/// Checks the folders tasks ask for and has the person allow them. Answers the tasks with the real paths, or why not.
+async function openFolders($: EngineInterface, tasks: Task[]): Promise<Task[] | string> {
+  const given = tasks.flatMap(t => t.addDirs ?? [])
+  if (!given.length) return tasks
+  const plain = (p: string) => p.replace(/\\/g, '/').replace(/(?<=.)\/+$/, '')
+  const fold = (p: string) => (/^[A-Za-z]:/.test(p) ? plain(p).toLowerCase() : plain(p))
+  const homeSet = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+  const home = homeSet ? fold(homeSet) : undefined
+  const real = new Map<string, string>()
+  for (const dir of given) {
+    const no = `The folder ${dir} can't be opened:`
+    if (!/^([A-Za-z]:)?[\\/]/.test(dir)) return `${no} give a full path.`
+    let found: string | undefined
+    try {
+      found = (await $.fs.stat(dir, { resolve: true })).realPath
+    } catch {}
+    if (found === undefined) return `${no} it was not found.`
+    const at = fold(found)
+    if (/^([a-z]:)?\/?$/.test(at)) return `${no} it is a whole drive.`
+    if (at.split('/').some(part => PRIVATE.has(part.toLowerCase()))) return `${no} it holds credentials or settings.`
+    if (home && (home === at || home.startsWith(`${at}/`))) return `${no} it holds your home folder.`
+    real.set(dir, found)
+  }
+  const list = [...new Set(real.values())]
+  let answer = ''
+  try {
+    answer = await $.ui.ask(`Let Gemini (agy) read and write in these folders outside the project?\n${list.join('\n')}\nAllow?`, ['Allow', 'Deny'])
+  } catch {}
+  if (answer !== 'Allow') return 'The user did not allow those folders.'
+  await update($, allowed, old => [...new Set([...old, ...list])])
+  return tasks.map(t => (t.addDirs ? { ...t, addDirs: t.addDirs.map(d => real.get(d)!) } : t))
+}
+
 /// Runs a delegate call's tasks in parallel and joins their replies, one section per task when there are several.
 async function runTasks($: EngineInterface, tasks: Task[]): Promise<string> {
   const replies = await Promise.all(
@@ -456,6 +518,8 @@ async function runTasks($: EngineInterface, tasks: Task[]): Promise<string> {
       } catch (err) {
         // One task's failure is its own reply, so the others still arrive.
         return { model, text: `This task failed: ${err instanceof Error ? err.message : String(err)}` }
+      } finally {
+        active--
       }
     }),
   )
@@ -635,9 +699,11 @@ async function callAgy(
   const think = final?.usage?.thinking_tokens ?? thinking
   if (!final)
     return { text: reply.trim() || `agy exited ${code}: ${err.trim()}`, ok: false, tokens: total, thinking: think, tools, steps }
-  if (final.error || (code !== null && code !== 0)) {
-    const why = final.error ? (typeof final.error === 'string' ? final.error : JSON.stringify(final.error)) : err.trim()
-    return { text: `agy failed (${final.status ?? `exit ${code}`}): ${why}`, ok: false, tokens: total, thinking: think, tools, steps }
+  // Success is a zero exit (null: killed by a signal) and, where agy names a status, SUCCESS.
+  if (final.error || code !== 0 || (final.status !== undefined && final.status !== 'SUCCESS')) {
+    const why = final.error ? (typeof final.error === 'string' ? final.error : JSON.stringify(final.error)) : err.trim() || final.response || reply
+    const how = code === null ? 'killed' : final.status && final.status !== 'SUCCESS' ? final.status : `exit ${code}`
+    return { text: `agy failed (${how}): ${why}`, ok: false, tokens: total, thinking: think, tools, steps }
   }
   const body = final.response ?? reply
   const blocked = [...new Set(final.denied_actions?.map(a => a.action).filter(Boolean))].join(', ')
